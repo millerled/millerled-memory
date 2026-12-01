@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>millerled 记忆系统架构 · v0.14</title>
+<style>
+:root {
+  color-scheme: light;
+  --paper: #f4f3ef;
+  --surface: #fffefa;
+  --ink: #172d31;
+  --muted: #4e6264;
+  --line: #cfd8d4;
+  --dark: #142e33;
+  --teal: #0c6656;
+  --mint: #dbece3;
+  --amber: #783d0c;
+  --sand: #f8ead3;
+  --blue: #234f73;
+  --ice: #e2edf6;
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; color: var(--ink); background: var(--paper); font-size: 15px; line-height: 1.65; }
+main, .wrap { width: min(1320px, calc(100% - 64px)); margin-inline: auto; }
+header { background: var(--dark); color: #fff; padding: 30px 0 0; }
+.hero { display: grid; grid-template-columns: 1.7fr 1fr; gap: 36px; align-items: end; padding-bottom: 26px; }
+.snapshot { font-size: 12px; color: #b5d8d0; font-weight: 650; }
+h1 { margin: 5px 0 9px; font-size: clamp(32px, 4vw, 54px); line-height: 1.18; letter-spacing: -.035em; }
+.hero p { margin-bottom: 0; color: #d6e6e4; }
+p { margin: 0 0 10px; }
+.runtime { padding: 12px 16px; background: #213e42; border-left: 3px solid #85c8b2; }
+.runtime span { display: block; font-size: 13px; color: #d6e6e4; }
+.runtime strong { color: #fff; }
+.nav { background: #213e42; }
+.nav .wrap { display: flex; align-items: center; flex-wrap: wrap; column-gap: 28px; }
+.nav a { color: #e4efed; font-size: 13px; text-decoration: none; padding: 11px 0; }
+.nav a:hover { text-decoration: underline; }
+a { color: var(--teal); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid #007968; outline-offset: 3px; }
+.nav a:focus-visible { outline-color: #9de1cf; }
+main { padding-block: 26px 50px; }
+section { scroll-margin-top: 14px; margin-bottom: 46px; }
+.section-head { display: flex; align-items: end; gap: 18px; justify-content: space-between; margin-bottom: 12px; }
+h2 { font-size: clamp(23px, 3vw, 31px); line-height: 1.3; margin: 0 0 4px; letter-spacing: -.025em; }
+h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; }
+.muted { color: var(--muted); }
+.section-head p { margin: 0; color: var(--muted); }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 650; background: var(--mint); color: #064d3f; }
+.tag.partial { background: var(--sand); color: var(--amber); }
+.tag.option { background: var(--ice); color: var(--blue); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 2px; }
+.overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 31%); gap: 14px; align-items: stretch; }
+.board, .detail, .card, .table-wrap { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; }
+.board { padding: 15px; }
+.board-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 13px; color: var(--muted); font-size: 12px; }
+.board-head strong { color: var(--ink); font-size: 14px; }
+.lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.lane { background: #eef5f0; border: 1px solid #d2e5d9; border-radius: 8px; padding: 9px; display: flex; flex-direction: column; }
+.lane.optional { background: #edf3f8; border-color: #d7e5ef; }
+.lane h3 { font-size: 14px; padding: 3px 3px 0; color: #14594e; }
+.lane.optional h3 { color: var(--blue); }
+.node { padding: 9px 10px; width: 100%; text-align: left; border-radius: 6px; border: 1px solid #bfcfc9; background: var(--surface); cursor: pointer; font: inherit; color: var(--ink); }
+.node:hover, .node[aria-pressed="true"] { border-color: var(--teal); background: #def0e6; }
+.node[aria-pressed="true"] { box-shadow: inset 3px 0 var(--teal); }
+.node b, .node span { display: block; }
+.node b { font-size: 14px; line-height: 1.4; }
+.node span { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.arrow { text-align: center; color: var(--teal); font-weight: 700; line-height: 20px; }
+.optional .arrow { color: var(--blue); }
+.board-foot { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-top: 10px; text-align: center; font-size: 12px; }
+.board-foot span { background: var(--mint); border-radius: 5px; padding: 4px 5px; }
+.board-foot span:last-child { background: var(--ice); }
+.detail { padding: 17px 18px; }
+.detail h3 { font-size: 23px; margin-top: 8px; }
+.detail dl { margin: 12px 0 0; }
+dt { color: var(--teal); font-size: 12px; font-weight: 700; }
+dd { margin: 1px 0 9px; font-size: 14px; }
+.detail p { font-size: 14px; }
+.inline-links { display: flex; flex-wrap: wrap; gap: 4px 13px; }
+.inline-links a { font-size: 13px; overflow-wrap: anywhere; }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 12px; }
+.grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.card { padding: 17px 19px; }
+.card p:last-child { margin-bottom: 0; }
+.card .tag { margin-bottom: 7px; }
+.card ul, .card ol { margin: 7px 0 0; padding-left: 21px; }
+.card li + li { margin-top: 5px; }
+.callout { margin: 13px 0 0; padding: 11px 14px; border-left: 3px solid #ae752e; background: var(--sand); }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+th, td { padding: 11px 15px; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { background: #e6efea; font-size: 13px; }
+tbody tr:last-child > * { border-bottom: 0; }
+tbody th { width: 19%; }
+code { padding: 1px 4px; border-radius: 3px; background: #edf0ed; font-size: .94em; overflow-wrap: anywhere; }
+.steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 12px; }
+.step { border-top: 3px solid var(--teal); padding: 13px 14px; border-radius: 5px 5px 8px 8px; background: var(--surface); }
+.step h3 { font-size: 15px; }
+.step p { font-size: 14px; margin: 0; }
+details { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 9px; }
+summary { cursor: pointer; font-size: 14px; color: var(--teal); font-weight: 700; }
+details > :not(summary) { margin-top: 8px; }
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.bars { margin-top: 12px; }
+.bar-label { display: flex; justify-content: space-between; font-size: 13px; margin-top: 8px; }
+.track { height: 8px; background: #e4e9e6; border-radius: 6px; overflow: hidden; }
+.track span { display: block; height: 100%; width: var(--rate); background: #678584; }
+.track .rerank { background: #0c7661; }
+.metrics small { color: var(--muted); display: block; margin-top: 10px; }
+footer { border-top: 1px solid var(--line); padding-top: 14px; font-size: 13px; color: var(--muted); }
+@media (max-width: 1020px) {
+  .overview { grid-template-columns: 1fr; }
+  .detail dl { display: grid; grid-template-columns: 80px 1fr; gap: 5px 13px; align-items: baseline; }
+}
+@media (max-width: 690px) {
+  main, .wrap { width: calc(100% - 28px); }
+  header { padding-top: 20px; }
+  .hero, .grid, .grid.two, .steps, .metrics { grid-template-columns: 1fr; gap: 10px; }
+  .hero { padding-bottom: 16px; }
+  .nav .wrap { column-gap: 15px; }
+  .section-head { flex-direction: column; align-items: start; gap: 7px; }
+  .board { padding: 9px; }
+  .board-head { align-items: start; flex-direction: column; gap: 1px; }
+  .lanes { gap: 5px; }
+  .lane { padding: 5px; }
+  .lane h3, .node b { font-size: 12px; }
+  .node { padding: 6px 4px; overflow-wrap: anywhere; }
+  .node span, .board-foot span { font-size: 11px; }
+  .board-foot { gap: 5px; }
+  th, td { padding: 9px; min-width: 120px; }
+  section { margin-bottom: 30px; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+@media print {
+  header { color: var(--ink); background: transparent; }
+  .hero p, .snapshot, .runtime span, .runtime strong { color: var(--ink); }
+  .runtime { background: transparent; }
+  .nav { display: none; }
+  main, .wrap { width: 100%; }
+  .overview, .card, tr { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap hero">
+    <div>
+      <div class="snapshot">2026-11-27 · 交接前快照</div>
+      <h1>millerled 记忆系统</h1>
+      <p>目标是换任何 Agent 都能接续同一份个人记忆。接入后，新 Agent 按权限查到你的偏好、决定、工作流和项目进度。</p>
+    </div>
+    <div class="runtime">
+      <span><strong>当前客户端</strong>　Codex 与 Claude Code 使用 v0.13</span>
+      <span><strong>本机维护模块</strong>　v0.14 已安装和验证</span>
+      <span><strong>正式项目交接</strong>　10 月 5 日版 · 更新稿待提交</span>
+    </div>
+  </div>
+  <nav class="nav" aria-label="架构导航">
+    <div class="wrap">
+      <a href="#overview">系统总图</a><a href="#clients">跨 Agent 接入</a><a href="#storage">数据与同步</a>
+      <a href="#recall">召回与压缩</a><a href="#ops">反刍与恢复</a>
+      <a href="#handoff">交接更新</a><a href="#evidence">评测与现状</a>
+    </div>
+  </nav>
+</header>
+<main>
+  <section id="overview" aria-labelledby="overview-title">
+    <div class="section-head">
+      <div><h2 id="overview-title">系统总图</h2><p>按一次读取的顺序查看。点击节点检查输入、输出和权限。</p></div>
+      <div class="legend" aria-label="状态图例">
+        <span class="tag">已接入</span><span class="tag option">可选能力</span><span class="tag partial">待验收或降级</span>
+      </div>
+    </div>
+    <div class="overview">
+      <div class="board">
+        <div class="board-head"><strong>客户端 → 本机记忆</strong><span>请求向下 · 结果由原入口返回</span></div>
+        <div class="lanes">
+          <div class="lane">
+            <h3>续接项目</h3>
+            <button class="node" data-node="hook" type="button" aria-pressed="true"><b>客户端 Hook</b><span>明确续接指定项目</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="trigger" type="button" aria-pressed="false"><b>项目触发规则</b><span>匹配句式 · 只读</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="handoff" type="button" aria-pressed="false"><b>项目交接</b><span>handoffs 当前版</span></button>
+          </div>
+          <div class="lane">
+            <h3>查结构化记忆</h3>
+            <button class="node" data-node="mcp" type="button" aria-pressed="false"><b>Skill + MCP</b><span>项目绑定 · stdio</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="verify" type="button" aria-pressed="false"><b>过滤与核证</b><span>范围 · 来源修订</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="hub" type="button" aria-pressed="false"><b>Memory Hub</b><span>记录 · 引句 · 人物</span></button>
+          </div>
+          <div class="lane optional">
+            <h3>查会话原文</h3>
+            <button class="node" data-node="session" type="button" aria-pressed="false"><b>CLI / 可选 MCP</b><span>按会话命名空间</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="rank" type="button" aria-pressed="false"><b>BM25 与预算</b><span>CLI 可替换重排器</span></button>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <button class="node" data-node="sessiondb" type="button" aria-pressed="false"><b>会话 SQLite</b><span>原始轮次 · 修订 · FTS</span></button>
+          </div>
+        </div>
+        <div class="board-foot"><span>共享 memory.sqlite · 本机</span><span>独立会话库 · 本机</span></div>
+      </div>
+      <aside class="detail" id="node-detail" aria-live="polite">
+        <span class="tag" id="node-status">已接入</span>
+        <h3 id="node-title">客户端 Hook</h3>
+        <p id="node-intro">在宿主发出模型请求前读取短交接。读取正常时，交接随这次请求进入模型上下文。</p>
+        <dl>
+          <dt>输入</dt><dd id="node-input">UserPromptSubmit 事件。</dd>
+          <dt>输出</dt><dd id="node-output">项目、时间、交接文本和截断标记。</dd>
+          <dt>边界</dt><dd id="node-limit">Codex 真实项目已验收。Claude Code 已连接 MCP 并通过隔离 Hook 测试，实际交互续接待验收。</dd>
+        </dl>
+        <a id="node-link" href="./memory_hook.py">memory_hook.py</a>
+      </aside>
+    </div>
+    <div class="grid">
+      <article class="card"><h3>现有来源与维护宿主</h3><p>Hermes 提供原有会话数据、自动注入和夜间提炼。<code>USER.md</code>、<code>MEMORY.md</code>、<code>SOUL.md</code> 也可通过本地 CLI 显式读取。</p></article>
+      <article class="card"><h3>可封装模块</h3><p>v0.14 ZIP 含引擎源码、Python 适配器、锁定依赖、配套 Skill 和验收脚本。解包后绑定已有 <code>config.json</code> 或隔离恢复库，读取已有记忆无需启动 Hermes。</p></article>
+      <article class="card"><h3>跨端阅读</h3><p>从 Memory Hub 导出项目 Markdown → 本地 Obsidian Vault → 由坚果云同步笔记。结构化页只是阅读投影，当前 AI 接入直接读取本机数据库。</p></article>
+    </div>
+  </section>
+
+  <section id="clients" aria-labelledby="clients-title">
+    <div class="section-head"><div><h2 id="clients-title">换 Agent 时怎么接上同一份记忆</h2><p>按客户端支持的能力接入，沿用同一数据、权限和来源。现有库用 <code>Hermes记忆体系</code> 定位本项目记录和交接。</p></div></div>
+    <div class="grid">
+      <article class="card"><h3>支持本机 MCP</h3><p>接入 <code>personal_memory</code>，用 Skill 或项目指令引导模型按需查询。Codex 与 Claude Code 当前项目已接入。支持 Hook 的客户端可以进一步实现明确续接时自动带入交接。</p></article>
+      <article class="card"><h3>能运行本地命令</h3><p>通过 Skill 调用 <code>memoryctl.py hub packet</code>，读取同一份结构记忆和项目交接。此方式适用于有终端、尚未配置 MCP 的客户端。</p></article>
+      <article class="card"><h3>只能提供文本或文件</h3><p>用经选择的结构化 Markdown 提供必要背景。网页端或其他设备的自动召回仍需接入能力和权限验证。</p></article>
+    </div>
+  </section>
+
+  <section id="storage" aria-labelledby="storage-title">
+    <div class="section-head"><div><h2 id="storage-title">数据落点与同步边界</h2><p>以下是记忆模块管理的数据范围。Vault 原有笔记沿用坚果云的现有规则，云端和手机接收情况待核验。</p></div></div>
+    <div class="table-wrap" tabindex="0" aria-label="数据落点表">
+      <table>
+        <thead><tr><th scope="col">存储</th><th scope="col">保存内容</th><th scope="col">读写与同步</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Memory Hub<br><code>memory.sqlite</code></th><td><code>sources → revisions → units → records</code> 保存来源、版本、单元与结构记录。另有提炼方案、人物、别名、当前交接和按需创建的交接历史。</td><td>本机。扫描、提炼、确认和更正写入。Hook、当前项目 MCP 和诊断只读。索引也存有来源修订与引句，备份保持本机。</td></tr>
+          <tr><th scope="row">Hermes 原生<br><code>state.db</code></th><td>Hermes 宿主的原生会话和消息。原生采集可按会话 ID 或渠道选范围。</td><td>本机。可封装采集对原库只读。现有 Hermes 夜间任务独立运行。</td></tr>
+          <tr><th scope="row">独立会话库<br><code>sessions.sqlite</code></th><td><code>turns</code>、<code>turn_revisions</code>、FTS5 和同步断点。命名空间绑定源文件与筛选条件。</td><td>本机。逐批保存轮次、索引和断点，失败可重试。更正可按消息 ID 重扫，上游删除或隐藏需另行处理已采集副本。</td></tr>
+          <tr><th scope="row">本地复核<br><code>rumination.sqlite</code></th><td>发现编号、状态、复核意见和单批重试回执。</td><td>本机。审计可只读，带 <code>--record-queue</code> 才刷新队列。通过 <code>--with-review-queue</code> 纳入备份。</td></tr>
+          <tr><th scope="row">Obsidian / 坚果云</th><td><code>个人知识网络/跨端结构化/</code> 项目页保存简短陈述、状态、日期、站内链接和手写补充。工作流按可复用与待确认分栏。</td><td>模块导出这份结构化 Markdown 提供跨端阅读。SQLite、会话原文、交接原稿、复核队列和凭据留在本机。</td></tr>
+          <tr><th scope="row">代码包与备份</th><td>ZIP 交付程序。数据备份保存索引、配置、回执等，并可显式加入会话库与复核队列。</td><td>本机备份可恢复到新目录，客户端可绑定恢复副本。代码包可重装，私人数据靠备份恢复。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="callout">数据落盘和模型上下文是两条边界。Hook 注入的交接、MCP 返回的证据会随当前请求供所选模型读取，当前项目 MCP 限定项目，且未启用会话原文工具。</p>
+  </section>
+
+  <section id="recall" aria-labelledby="recall-title">
+    <div class="section-head"><div><h2 id="recall-title">读取时，系统保留哪些信息</h2><p>项目交接、结构化事实和会话原文各有证据等级与压缩方式。</p></div></div>
+    <div class="grid">
+      <article class="card">
+        <h3>明确续接 · 短交接</h3>
+        <ol><li>输入「继续Hermes记忆体系」。</li><li>Hook 在 2 秒查询预算内读取 <code>handoffs</code> 的当前版，最多带入 6,000 字符。</li><li>模型收到更新时间和人工交接标记。需核实的内容再走 MCP 查记录或原文。</li></ol>
+        <details><summary>触发失败时的行为</summary><p>单写「继续」或普通问题没有自动注入。读取失败时模型请求仍可继续，Hook 向宿主错误流报告。交接过长可从 MCP 查询完整稿。</p></details>
+      </article>
+      <article class="card">
+        <h3>查事实 · 结构化召回</h3>
+        <ol><li><code>recall</code> 按项目、人物、时间和类别查找，并核对来源有效性。</li><li>默认工作流仅返回已确认且依据有效的流程。显式开启 <code>include_workflow_material</code> 可查候选材料。</li><li><code>search_sources</code> 核对原话，<code>person_graph</code> 查询关联人物并保留同名歧义。</li></ol>
+        <details><summary>中文回退与事实状态</summary><p><code>lexical-zh</code> 是显式选项。原词法候选为空时，尝试去掉识别到的口语外框，再找完整短语。来源材料、候选、计划与已确认记录保留各自状态。延后、更正或取消仍需要核对时间和证据。</p></details>
+      </article>
+      <article class="card">
+        <h3>查原话 · 会话预算</h3>
+        <ol><li>在已绑定的命名空间中用 FTS5/BM25 检索。</li><li>CLI 可选 ONNX cross-encoder。直接按模型分数重排，或用 RRF 融合名次。默认打分前 40 条。</li><li>按字符预算选取原文，附会话 ID、轮次 ID 和修订号。可选 MCP 仍使用原策略。</li></ol>
+        <details><summary>可替换范围</summary><p>CLI 可更换兼容的 ONNX 模型和 tokenizer。原候选未命中的证据需要改召回，换重排模型无法找回。字符压缩通过选取片段完成，当前这条路径保留原话。</p></details>
+      </article>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>写入结构记忆</h3>
+      <p>配置范围内的日记、微信 TXT、项目资料 → 扫描登记来源和修订 → 按单元提炼、保留证据引句 → 候选复核 → 确认或用 <code>supersede</code> 建立新旧关系 → 召回时核验当前版本。历史会话可按范围重放补充证据，正式记录通过独立的复核和更正入口更新。</p>
+      <p>Hermes 会话 → <code>session-sync-hermes</code> 或 JSONL 导入 → 独立会话库。提炼成结构记忆需要单独的采集及审核流程。</p>
+    </div>
+  </section>
+
+  <section id="ops" aria-labelledby="ops-title">
+    <div class="section-head"><div><h2 id="ops-title">反刍、维护与恢复</h2><p>程序负责查结构和记状态，复核 Agent 对照证据判断含义，已确认的更正走原有写入入口。</p></div></div>
+    <div class="grid two">
+      <article class="card">
+        <span class="tag partial">待办 #1 开放</span>
+        <h3>反刍发现问题</h3>
+        <ol><li><code>ruminate</code> 检查来源过期、工作流依据、版本互指、别名断链和循环。同标题、同身份集合的分歧只标为疑似冲突。</li><li>刷新本地队列时跨轮复用编号，覆盖足够才将旧问题标为「未再观察」，复发可重新打开。</li><li>Agent 阅读具体引句、时间与适用范围后提供复核意见。证据不足的完整流程继续待审。</li></ol>
+        <details><summary>当前 #1 的具体含义</summary><p>旧依据支持独立程序和每日收割，完整六步流程未核实获得确认。当前项目默认工作流为 0 条，显式复核能读候选材料。</p></details>
+      </article>
+      <article class="card">
+        <span class="tag partial">最新夜间回执仍降级</span>
+        <h3>失败批次可单独重试</h3>
+        <ol><li><code>status</code> 汇总索引、积压、最近回执、恢复验收与客户端配置。<code>doctor</code> 可选深查来源和会话索引。</li><li><code>rumination-retry</code> 预检指定来源批次。以绑定的源修订和单元提交证据方案，可重试并核查回执。</li><li>真实待办 #2 已处理 1 个单元并新增 5 条来源材料，标为「未再观察」。原夜间回执仍保留，远端提炼服务状态待后续运行核验。</li></ol>
+        <details><summary>自动化的当前边界</summary><p>Hermes 有自己的夜间编排。模块提供审计、队列和重试入口。截至本次核对，语义冲突自动合并、跨客户端会话采集统一调度仍未验收。</p></details>
+      </article>
+    </div>
+    <div class="steps" aria-label="备份恢复链路">
+      <article class="step"><h3>冻结本机快照</h3><p><code>backup</code> 在明确的新目录保存 SQLite 快照、数据清单和文件校验值。</p></article>
+      <article class="step"><h3>恢复到新目录</h3><p><code>restore</code> 先核对清单、校验值与 SQLite 完整性，再恢复并绑定副本。</p></article>
+      <article class="step"><h3>复核来源与引用</h3><p>核查原证据及会话引用。单独报告孤立统计、来源失效与不合格的工作流依据。</p></article>
+      <article class="step"><h3>重新接入客户端</h3><p>核验恢复副本的 MCP 连接、项目召回和交接，保留原库供回读。</p></article>
+    </div>
+    <p class="callout">隔离恢复测试通过。上次真实库恢复验收仍为降级，原因包括 1 条工作流依据不合格。记录数量对齐与证据有效需要分别验收。</p>
+  </section>
+
+  <section id="handoff" aria-labelledby="handoff-title">
+    <div class="section-head"><div><h2 id="handoff-title">v0.14 交接更新路径</h2><p>本次展示是只读核对。正式库仍保留 10 月 5 日版，更新稿已经预检。</p></div></div>
+    <div class="steps">
+      <article class="step"><h3>预检草案</h3><p><code>handoff-update --file</code> 返回当前版本、草案长度与变化标记。</p></article>
+      <article class="step"><h3>按版本提交</h3><p>明确同意后，用 <code>--apply --expected-updated-at</code> 提交。库中版本变化时返回冲突。</p></article>
+      <article class="step"><h3>同事务归档</h3><p>上一版写入 <code>handoff_history</code>，新稿切换为当前版。任一步失败都会回滚。</p></article>
+      <article class="step"><h3>恢复旧稿</h3><p><code>handoff-history</code> 列版本。用 <code>--from-version</code> 预检并按当前版本提交回滚。</p></article>
+    </div>
+    <p class="callout">现用 v0.13 Hook 和只读 MCP 仍读同一张当前交接表。用 v0.14 的版本化入口更新数据后，已验收的 Hook 可直接读取新稿。</p>
+    <details><summary>写入入口的兼容行为</summary><p>本地新版 CLI 强制提供预检版本。可选 MCP 写入工具 <code>save_handoff</code> 接受 <code>expected_updated_at</code>，旧调用省略时仅从服务收到请求后检查并发。Hermes 旧 <code>hub handoff</code> 仍沿用原写入方式。当前项目配置只给客户端读取权限。</p></details>
+  </section>
+
+  <section id="evidence" aria-labelledby="evidence-title">
+    <div class="section-head"><div><h2 id="evidence-title">评测与当前状态</h2><p>公开评测采用同一 6,000 字符预算，衡量保留的原始证据。v0.14 的改动针对交接运维。</p></div></div>
+    <div class="metrics">
+      <article class="card">
+        <h3>LoCoMo · 1,533 题</h3>
+        <div class="bars">
+          <div class="bar-label"><span>BM25</span><b>65.03%</b></div><div class="track" aria-hidden="true"><span style="--rate:65.03%"></span></div>
+          <div class="bar-label"><span>TinyBERT + RRF</span><b>66.29%</b></div><div class="track" aria-hidden="true"><span class="rerank" style="--rate:66.29%"></span></div>
+        </div>
+        <small>+1.26 个百分点 · 39 题改善 / 10 题退步 · 本地 P95 4.4 → 79.7 ms</small>
+      </article>
+      <article class="card">
+        <h3>LongMemEval-S · 470 题</h3>
+        <div class="bars">
+          <div class="bar-label"><span>BM25</span><b>79.56%</b></div><div class="track" aria-hidden="true"><span style="--rate:79.56%"></span></div>
+          <div class="bar-label"><span>TinyBERT + RRF</span><b>82.35%</b></div><div class="track" aria-hidden="true"><span class="rerank" style="--rate:82.35%"></span></div>
+        </div>
+        <small>+2.79 个百分点 · 30 题改善 / 7 题退步 · 本地 P95 6.5 → 191.1 ms</small>
+      </article>
+    </div>
+    <div class="grid">
+      <article class="card"><span class="tag">实库只读核对</span><h3>466 条结构记录</h3><p>30 个来源、39 个处理单元、待提炼单元 0。项目复核队列 1 项开放、1 项未再观察。结构记录包含来源材料等不同状态。</p></article>
+      <article class="card"><span class="tag option">默认保留 BM25</span><h3>重排收益有代价</h3><p>收益来自命中证据更早进入预算。个别题因排序或短预算丢失证据。较高的保留率只说明预算内留住了更多原始证据。</p></article>
+      <article class="card"><span class="tag partial">实际验收缺口</span><h3>跨端与运维</h3><p>Claude Code 真实交互 Hook、坚果云对端、中文真实用例、语义冲突发现和新一轮真实库恢复仍待验证。</p></article>
+    </div>
+  </section>
+  <footer>
+    <div class="inline-links">
+      <a href="./README-module.md">模块说明与接入命令</a>
+      <a href="./BENCHMARK-RESULTS.md">评测、客户端与恢复回执</a>
+      <a href="./skills/personal-memory/SKILL.md">配套 Skill</a>
+      <a href="./millerled-memory-v0.14.0.zip">millerled v0.14 代码包</a>
+    </div>
+  </footer>
+</main>
+<script>
+const nodes = {
+  hook: ['客户端 Hook', '已接入', '',
+    '在宿主发出模型请求前读取短交接。读取正常时，交接随这次请求进入模型上下文。',
+    'UserPromptSubmit 事件。', '项目、时间、交接文本和截断标记。',
+    'Codex 真实项目已验收。Claude Code 已连接 MCP 并通过隔离 Hook 测试，实际交互续接待验收。', 'memory_hook.py'],
+  trigger: ['项目触发规则', '已接入', '',
+    '仅匹配显式续接目标项目的句式，例如「继续Hermes记忆体系」。',
+    '事件名、提示词和本机配置中的项目名。', '命中才查询；2 秒超时，最多 6,000 字符。',
+    '单写「继续」由对话和 Skill/MCP 处理。Hook 直接读取数据库。', 'memory_hook.py'],
+  handoff: ['项目交接', '已接入', '',
+    '每个项目保留一份供续接读取的当前稿，由人工指定内容。',
+    '项目名；写入需要明确同意并绑定当前版本。', '当前交接和更新时间；v0.14 可查历史版本。',
+    '交接是人工进度说明，涉及事实时按记录与来源再核对。', 'memory_handoff.py'],
+  mcp: ['Skill + MCP', '已接入', '',
+    'Skill 指导何时召回和怎样解释依据。MCP 通过本机 stdio 提供查询。',
+    '项目、查询词、人物、时间及类别。', 'health、recall、search_sources、person_graph。',
+    '当前绑定 Hermes记忆体系；跨项目请求会拒绝，写入和会话原文工具关闭。', 'memory_mcp.py'],
+  verify: ['过滤与核证', '已接入', '',
+    '先限制检索范围和来源有效性，再挑选相应类别的记录。',
+    '记录状态、来源修订和工作流所依赖的父记录。', '有依据记录、匹配信息、候选及复核所需标记。',
+    '保留计划与来源材料的原有状态。默认可复用工作流还要求已确认。', 'structured_memory.py'],
+  hub: ['Memory Hub', '已接入', '',
+    'SQLite 中有结构化记录、来源修订、提炼单元、人物、别名和交接。',
+    '本机配置指定的项目材料、明确确认或更正。', '供 MCP 读取的结构记忆，以及 Obsidian 的 Markdown 投影。',
+    '来源修订和引句包含本地资料。整库备份留在本机。', 'memoryctl.py'],
+  session: ['CLI / 可选 MCP', '可选能力', 'option',
+    '从独立会话库检索历史原话，适用于对照决定的时间和后续更正。',
+    '查询词和预先绑定的命名空间。', '预算内原文及可定位的轮次引用。',
+    '当前项目绑定的 MCP 未启用 session_recall。可通过独立 CLI 或单独配置的服务接入。', 'session_memory.py'],
+  rank: ['BM25 与预算', '可选能力', 'option',
+    '先做词法召回，再按字符预算装入原话。CLI 可以显式重排。',
+    'FTS5 候选，或本地 ONNX 模型与 tokenizer。', '候选顺序、保留原文、预算与引用。',
+    '默认 BM25。RRF 可改善证据保留，但候选漏召回和延迟要单独评估。', 'session_reranker.py'],
+  sessiondb: ['会话 SQLite', '可选能力', 'option',
+    '独立存放会话原文、旧修订和同步断点。',
+    '从 Hermes state.db 增量读取，或导入 JSONL。', 'turns、turn_revisions、FTS5 和 hermes_sync。',
+    '已在真实 Hermes 单会话验证增量和幂等。跨客户端原生采集尚未接通。', 'hermes_session_sync.py'],
+};
+const buttons = [...document.querySelectorAll('[data-node]')];
+const fields = ['node-title', 'node-status', null, 'node-intro', 'node-input', 'node-output', 'node-limit'];
+buttons.forEach(button => {
+  button.addEventListener('click', () => {
+    const node = nodes[button.dataset.node];
+    buttons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+    fields.forEach((id, index) => {
+      if (id) document.getElementById(id).textContent = node[index];
+    });
+    document.getElementById('node-status').className = ('tag ' + node[2]).trim();
+    const link = document.getElementById('node-link');
+    link.href = './' + node[7];
+    link.textContent = node[7];
+  });
+});
+</script>
+</body>
+</html>

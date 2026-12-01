@@ -1,0 +1,14 @@
+.venv/
+.rerank-venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.local.json
+*.zip
+*.patch
+.claude/
+.codex/
+engine/
+.maintenance-stage/
+.benchmark-data/
+benchmark-runs/
