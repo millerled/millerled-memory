@@ -1,0 +1,37 @@
+# millerled-memory v2 独立内核配置文件（零 Hermes 依赖）
+storage:
+  data_dir: "${MILLERLED_MEMORY_HOME:~/.millerled-memory/data}"
+  main_db: "main.sqlite"          # 规范事实主库（MCP 仅 ?mode=ro 只读挂载）
+  staging_db: "staging.sqlite"    # Agent 受控写入暂存区（proposals）
+  usage_db: "usage.sqlite"        # 独立应用信号日志（usage_events）
+  sessions_db: "sessions.sqlite"  # 无损会话原文库
+  export_dir: "${MILLERLED_MEMORY_HOME:~/.millerled-memory/views}"
+  obsidian_vault: ""              # 可选：填入你的 Obsidian Vault 路径即自动只读投影
+
+retrieval:
+  top_k: 8
+  include_provisional: true       # 允许检索 T1 即时生效提案（带 [provisional] 标签）
+  vector:
+    enabled: false                # 安装 fastembed 后改为 true，即可开启 FTS5 + 本地向量双路 RRF
+    model_name: "BAAI/bge-small-zh-v1.5"
+    rrf_k: 60                     # 倒数排名融合平滑常数
+
+decay:
+  base_half_life_days:
+    status: 14
+    event: 60
+    decision: 180
+    workflow: 180
+    preference: 365
+    relation: 365
+  exempt_kinds: ["rule", "constraint"]  # 红线豁免零引用衰减
+  rehearsal_cap: 3.0
+  hot_threshold: 0.40
+  warm_threshold: 0.15
+
+guardrails:
+  max_auto_promote_per_run: 20    # 单晚自动晋升熔断阈值
+  max_demote_ratio_per_run: 0.15  # 单晚沉底占比熔断阈值
+
+legacy_hermes:
+  enabled: false                  # 原 Hermes 文件原样保留，但默认彻底冻结不加载

@@ -1,9 +1,19 @@
 [project]
 name = "personal-memory-module"
-version = "0.74.0"
-description = "Local evidence-backed memory adapters and recovery tools"
+version = "2.0.0"
+description = "Local evidence-backed memory adapters, Hermes-decoupled v2 core, and recovery tools"
 requires-python = ">=3.11,<3.14"
 dependencies = ["mcp==2.0.0", "PyYAML==6.0.3", "backports.zstd==1.8.1"]
 
+[project.optional-dependencies]
+vector = ["fastembed>=0.4.0"]
+rerank = ["onnxruntime>=1.18.0", "tokenizers>=0.20.0"]
+
+[dependency-groups]
+dev = ["pytest>=8.0.0"]
+
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
