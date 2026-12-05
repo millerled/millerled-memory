@@ -1,6 +1,6 @@
 [project]
 name = "personal-memory-module"
-version = "2.0.0"
+version = "2.3.0"
 description = "Local evidence-backed memory adapters, Hermes-decoupled v2 core, and recovery tools"
 requires-python = ">=3.11,<3.14"
 dependencies = ["mcp==2.0.0", "PyYAML==6.0.3", "backports.zstd==1.8.1"]

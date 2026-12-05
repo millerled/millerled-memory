@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .retrieval import tokenize_bilingual
+from .store import MemoryStore
+
+TOMBSTONE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tombstones (
+    id TEXT PRIMARY KEY,
+    record_id TEXT DEFAULT '',
+    content_hash TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    entity TEXT DEFAULT '',
+    content TEXT NOT NULL,
+    tokens TEXT NOT NULL,
+    reason TEXT DEFAULT '',
+    deleted_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_hash ON tombstones(content_hash, active);
+CREATE INDEX IF NOT EXISTS idx_tombstones_kind_ent ON tombstones(kind, entity, active);
+"""
+
+
+def compute_content_hash(kind: str, entity: str, content: str) -> str:
+    norm = " ".join(content.strip().lower().split())
+    return hashlib.sha256(f"{kind}|{entity.strip().lower()}|{norm}".encode("utf-8")).hexdigest()[:24]
+
+
+def _jaccard(tokens_a: str, tokens_b: str) -> float:
+    sa, sb = set(tokens_a.split()), set(tokens_b.split())
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+class TombstoneLedger:
+    """
+    显式删除账本（防僵尸记忆复活）。
+    - 存储于 staging.sqlite（保持 MCP 对 main.sqlite 只读），同时追加镜像至 data_dir/tombstones.jsonl。
+    - 在 WriteGate、Maintainer、migrate_v1_to_v2 三个入口拦截精确或高相似已删记忆。
+    """
+
+    def __init__(self, store: MemoryStore, *, jaccard_threshold: float = 0.65):
+        self.store = store
+        self.jaccard_threshold = float(jaccard_threshold)
+        self.jsonl_path: Path = store.cfg.data_dir / "tombstones.jsonl"
+        with self.store.connect_staging() as conn:
+            conn.executescript(TOMBSTONE_SCHEMA)
+
+    def _append_audit(self, event: dict) -> None:
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.jsonl_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def forget_record(self, record_id: str, *, reason: str = "") -> dict:
+        """删除主库中的指定记录、清理 FTS5 索引、写入墓碑账本并清理同类暂存提案。"""
+        rid = record_id.strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        with self.store.connect_main_rw() as mconn:
+            row = mconn.execute(
+                "SELECT id, kind, entity, content, tokens FROM records WHERE id = ?",
+                (rid,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "reason": "record_not_found", "record_id": rid}
+
+            mconn.execute(
+                "UPDATE records SET status = 'deleted', valid_to = ?, tier = 'cold' WHERE id = ?",
+                (now_iso, rid),
+            )
+            mconn.execute("DELETE FROM records_fts WHERE id = ?", (rid,))
+
+        kind, entity, content, tokens = row["kind"], row["entity"] or "", row["content"], row["tokens"]
+        chash = compute_content_hash(kind, entity, content)
+        tid = f"tomb_{uuid.uuid4().hex[:12]}"
+
+        with self.store.connect_staging() as sconn:
+            sconn.execute(
+                """
+                INSERT INTO tombstones
+                (id, record_id, content_hash, kind, entity, content, tokens, reason, deleted_at, active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (tid, rid, chash, kind, entity, content, tokens, reason.strip(), now_iso),
+            )
+            sconn.execute("DELETE FROM proposals WHERE content_hash = ?", (chash,))
+
+        self._append_audit({
+            "action": "forget", "tombstone_id": tid, "record_id": rid,
+            "kind": kind, "entity": entity, "content_hash": chash,
+            "reason": reason.strip(), "ts": now_iso,
+        })
+        return {"ok": True, "tombstone_id": tid, "record_id": rid, "content_hash": chash}
+
+    def add_pattern(self, *, kind: str, content: str, entity: str = "", reason: str = "") -> dict:
+        """直接登记一条封杀模式（即使当前尚未入主库，也可防止旧快照/蒸馏复活）。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        chash = compute_content_hash(kind, entity, content)
+        tokens = tokenize_bilingual(content)
+        tid = f"tomb_{uuid.uuid4().hex[:12]}"
+
+        with self.store.connect_staging() as sconn:
+            sconn.execute(
+                """
+                INSERT INTO tombstones
+                (id, record_id, content_hash, kind, entity, content, tokens, reason, deleted_at, active)
+                VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (tid, chash, kind, entity.strip(), content.strip(), tokens, reason.strip(), now_iso),
+            )
+            sconn.execute("DELETE FROM proposals WHERE content_hash = ?", (chash,))
+
+        self._append_audit({
+            "action": "block_pattern", "tombstone_id": tid, "kind": kind,
+            "entity": entity.strip(), "content_hash": chash, "reason": reason.strip(), "ts": now_iso,
+        })
+        return {"ok": True, "tombstone_id": tid, "content_hash": chash}
+
+    def match(
+        self,
+        *,
+        kind: str,
+        entity: str,
+        content: str,
+        tokens: str | None = None,
+        record_id: str = "",
+    ) -> dict | None:
+        """检查候选记忆是否命中活跃墓碑（精确哈希 / record_id / 同类高相似）。"""
+        chash = compute_content_hash(kind, entity, content)
+        cand_tokens = tokens if tokens is not None else tokenize_bilingual(content)
+        ent_low = (entity or "").strip().lower()
+
+        with self.store.connect_staging() as sconn:
+            exact = sconn.execute(
+                "SELECT id, record_id, kind, entity, reason, deleted_at FROM tombstones WHERE active = 1 AND (content_hash = ? OR (record_id != '' AND record_id = ?)) LIMIT 1",
+                (chash, record_id),
+            ).fetchone()
+            if exact:
+                return {**dict(exact), "match_type": "exact"}
+
+            rows = sconn.execute(
+                "SELECT id, record_id, kind, entity, tokens, reason, deleted_at FROM tombstones WHERE active = 1 AND kind = ?",
+                (kind,),
+            ).fetchall()
+            for r in rows:
+                t_ent = (r["entity"] or "").strip().lower()
+                if t_ent and ent_low and t_ent != ent_low:
+                    continue
+                if _jaccard(r["tokens"], cand_tokens) >= self.jaccard_threshold:
+                    return {
+                        "id": r["id"], "record_id": r["record_id"], "kind": r["kind"],
+                        "entity": r["entity"], "reason": r["reason"], "deleted_at": r["deleted_at"],
+                        "match_type": "similar",
+                    }
+        return None
+
+    def restore(self, tombstone_id: str) -> bool:
+        """解除某条墓碑封杀（软恢复，保留审计历史）。"""
+        tid = tombstone_id.strip()
+        with self.store.connect_staging() as sconn:
+            cur = sconn.execute("UPDATE tombstones SET active = 0 WHERE id = ? AND active = 1", (tid,))
+            changed = cur.rowcount > 0
+        if changed:
+            self._append_audit({
+                "action": "restore", "tombstone_id": tid,
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
+        return changed
+
+    def list_active(self) -> list[dict]:
+        with self.store.connect_staging() as sconn:
+            rows = sconn.execute(
+                "SELECT id, record_id, kind, entity, content, reason, deleted_at FROM tombstones WHERE active = 1 ORDER BY deleted_at DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]

@@ -43,10 +43,12 @@ class LocalEmbedder:
         *,
         enabled: bool = False,
         model_name: str = "BAAI/bge-small-zh-v1.5",
+        query_prefix: str = "",
         embed_fn: EmbedFn | None = None,
     ):
         self.enabled = enabled
         self.model_name = model_name
+        self.query_prefix = query_prefix
         self._embed_fn = embed_fn
         self._model = None
         self._init_failed = False
@@ -80,6 +82,7 @@ class LocalEmbedder:
             return None
         return [vec.tolist() if hasattr(vec, "tolist") else list(vec) for vec in model.embed(texts)]
 
-    def embed_one(self, text: str) -> list[float] | None:
-        vecs = self.embed_texts([text])
+    def embed_one(self, text: str, *, is_query: bool = False) -> list[float] | None:
+        inp = f"{self.query_prefix}{text}" if (is_query and self.query_prefix) else text
+        vecs = self.embed_texts([inp])
         return vecs[0] if vecs else None

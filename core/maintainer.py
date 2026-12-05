@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from .embeddings import LocalEmbedder, pack_vector
 from .store import MemoryStore
+from .tombstone import TombstoneLedger
 
 STATUS_MULT = {
     "active": 1.0,
@@ -64,6 +65,7 @@ def _jaccard(tokens_a: str, tokens_b: str) -> float:
 class Maintainer:
     def __init__(self, store: MemoryStore, embedder: LocalEmbedder | None = None):
         self.store = store
+        self.tombstones = TombstoneLedger(store)
         self.embedder = embedder or LocalEmbedder(
             enabled=store.cfg.vector_enabled,
             model_name=store.cfg.vector_model_name,
@@ -165,8 +167,12 @@ class Maintainer:
 
         to_promote: list[tuple[dict, str | None]] = []
         to_park_conflict: list[str] = []
+        to_drop_tombstone: list[str] = []
 
         for p in proposals:
+            if self.tombstones.match(kind=p['kind'], entity=p.get('entity', ''), content=p['content'], tokens=p.get('tokens')):
+                to_drop_tombstone.append(p['id'])
+                continue
             conflict_id: str | None = None
             p_ent = (p.get("entity") or "").strip().lower()
             p_proj = (p.get("project") or "").strip().lower()
@@ -274,6 +280,8 @@ class Maintainer:
                         uconn.execute("DELETE FROM usage_events WHERE record_id = ?", (old_pid,))
 
             with self.store.connect_staging() as sconn:
+                if to_drop_tombstone:
+                    sconn.executemany("DELETE FROM proposals WHERE id = ?", [(pid,) for pid in to_drop_tombstone])
                 if to_promote:
                     sconn.executemany("DELETE FROM proposals WHERE id = ?", [(p["id"],) for p, _ in to_promote])
                 if to_park_conflict:

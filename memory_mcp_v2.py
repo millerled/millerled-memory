@@ -52,15 +52,17 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
         with store.connect_main_ro() as mconn:
             active = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL").fetchone()[0]
             total = mconn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
-            handoffs = mconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+            handoffs_legacy = mconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
             entities = mconn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
             aliases = mconn.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
             vec_cnt = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL AND embedding IS NOT NULL").fetchone()[0]
         with store.connect_staging() as sconn:
             pending = sconn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0]
+            handoffs_stg = sconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+            handoffs = max(handoffs_stg, handoffs_legacy)
         return {
             "status": "ok",
-            "version": "2.0.0",
+            "version": "2.3.0",
             "legacy_hermes_enabled": cfg.legacy_hermes_enabled,
             "vector_enabled": cfg.vector_enabled,
             "vector_available": retriever.embedder.available,
@@ -99,6 +101,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             "project": project,
             "handoff": handoff,
             "count": len(items),
+            "rewritten_queries": retriever.last_rewritten_queries,
             "items": [
                 {
                     "id": it["id"],
@@ -190,7 +193,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
         if has_credential(content):
             return {"ok": False, "reason": "blocked_credential"}
         now = datetime.now(timezone.utc).isoformat()
-        with store.connect_main_rw() as conn:
+        with store.connect_staging() as conn:
             cur = conn.execute("SELECT content, updated_at, version FROM handoffs WHERE project = ?", (proj,)).fetchone()
             if expected_updated_at == "absent" and cur is not None:
                 return {"ok": False, "reason": "conflict_exists", "current_updated_at": cur["updated_at"]}

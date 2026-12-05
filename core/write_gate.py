@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from .retrieval import tokenize_bilingual
 from .store import MemoryStore
+from .tombstone import TombstoneLedger
 
 try:
     from memory_sensitive import contains_credential as _contains_credential
@@ -15,18 +17,21 @@ except ImportError:
         return any(k in low for k in ("sk-", "ghp_", "bearer ", "-----begin private key", "api_key=", "password="))
 
 
+_EXTRA_CRED_RE = re.compile(r"(?:sk-[a-z0-9_-]{8,}|ghp_[a-z0-9]{10,}|bearer\s+[a-z0-9._-]{10,}|-----begin private key|password=)", re.I)
+
+
 def has_credential(text: str) -> bool:
     if not text:
         return False
     if _contains_credential(text):
         return True
-    low = text.lower()
-    return any(k in low for k in ("sk-proj-", "ghp_", "-----begin private key", "password="))
+    return bool(_EXTRA_CRED_RE.search(text))
 
 
 class WriteGate:
     def __init__(self, store: MemoryStore):
         self.store = store
+        self.tombstones = TombstoneLedger(store)
 
     def propose(
         self,
@@ -39,12 +44,19 @@ class WriteGate:
         evidence_quote: str = "",
         explicit_user_intent: bool = False,
         confidence: float = 0.75,
+        override_tombstone: bool = False,
         project: str = "",
         slot_key: str = "",
     ) -> dict:
         # 闸门 1：明文凭证硬拦截
         if has_credential(content) or has_credential(evidence_quote):
             return {"accepted": False, "reason": "blocked_credential"}
+
+        # 闸门 1.5：显式删除账本防复活拦截
+        if not override_tombstone:
+            tomb = self.tombstones.match(kind=kind, entity=entity, content=content)
+            if tomb:
+                return {"accepted": False, "reason": "blocked_tombstone", "tombstone_id": tomb["id"], "match_type": tomb["match_type"]}
 
         norm = " ".join(content.strip().lower().split())
         chash = hashlib.sha256(f"{kind}|{project.lower()}|{entity.lower()}|{norm}".encode("utf-8")).hexdigest()[:24]

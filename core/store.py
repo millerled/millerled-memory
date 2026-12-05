@@ -88,6 +88,18 @@ CREATE TABLE IF NOT EXISTS proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_hash ON proposals(content_hash);
 CREATE INDEX IF NOT EXISTS idx_proposals_tier ON proposals(route_tier);
+CREATE TABLE IF NOT EXISTS handoffs (
+    project TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS handoff_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    content TEXT NOT NULL,
+    saved_at TEXT NOT NULL
+);
 """
 
 USAGE_SCHEMA = """

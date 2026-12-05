@@ -3,11 +3,13 @@ import argparse
 import json
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 from .compiler import ViewCompiler
 from .config import MemoryConfig
 from .maintainer import Maintainer
 from .store import MemoryStore
+from .tombstone import TombstoneLedger
 
 
 def _cmd_maintain(args: argparse.Namespace) -> int:
@@ -53,6 +55,121 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    cfg = MemoryConfig.load(args.config)
+    store = MemoryStore(cfg)
+    action = args.review_action
+
+    if action == "list":
+        with store.connect_staging() as sconn:
+            rows = [
+                dict(r)
+                for r in sconn.execute(
+                    "SELECT id, kind, entity, content, source_agent, mention_count, created_at "
+                    "FROM proposals WHERE route_tier = 'T3_REVIEW' ORDER BY mention_count DESC, created_at DESC"
+                ).fetchall()
+            ]
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        elif not rows:
+            print("[millerled-memory review] 当前无待审阅的 T3 提案。")
+        else:
+            for r in rows:
+                print(f"- {r['id']} [{r['kind']}/{r['entity'] or '-'}] ({r['source_agent']}, x{r['mention_count']}): {r['content']}")
+        return 0
+
+    pid = (args.proposal_id or "").strip()
+    if not pid:
+        print("错误：approve / reject 必须指定 proposal_id。", file=sys.stderr)
+        return 1
+
+    with store.connect_staging() as sconn:
+        row = sconn.execute("SELECT id, route_tier FROM proposals WHERE id = ?", (pid,)).fetchone()
+        if not row:
+            print(f"未找到提案：{pid}", file=sys.stderr)
+            return 1
+        if action == "reject":
+            sconn.execute("DELETE FROM proposals WHERE id = ?", (pid,))
+            print(f"[millerled-memory review] 已驳回并移除提案 {pid}")
+            return 0
+        # approve -> 升级为 T1_PROVISIONAL，可选立即晋升并重编视图
+        sconn.execute("UPDATE proposals SET route_tier = 'T1_PROVISIONAL' WHERE id = ?", (pid,))
+
+    if args.promote:
+        receipt = Maintainer(store).run(force=False)
+        if not receipt.dry_run:
+            ViewCompiler(store).compile_all()
+        print(f"[millerled-memory review] 已批准并触发晋升 {pid} (promoted={receipt.promoted_count})")
+    else:
+        print(f"[millerled-memory review] 已批准提案 {pid} -> T1_PROVISIONAL（下次 maintain 正式入主库）")
+    return 0
+
+
+
+
+def _cmd_forget(args: argparse.Namespace) -> int:
+    cfg = MemoryConfig.load(args.config)
+    store = MemoryStore(cfg)
+    ledger = TombstoneLedger(store)
+    res = ledger.forget_record(args.record_id, reason=args.reason)
+    if not res.get("ok"):
+        print(f"[millerled-memory forget] 失败：{res}", file=sys.stderr)
+        return 1
+    if not args.no_export:
+        ViewCompiler(store).compile_all()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"[millerled-memory forget] 已永久遗忘 {res['record_id']} -> 墓碑 {res['tombstone_id']}（已防复活并重编视图）")
+    return 0
+
+
+def _cmd_tombstones(args: argparse.Namespace) -> int:
+    cfg = MemoryConfig.load(args.config)
+    store = MemoryStore(cfg)
+    ledger = TombstoneLedger(store)
+    if args.tomb_action == "list":
+        rows = ledger.list_active()
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        elif not rows:
+            print("[millerled-memory tombstones] 当前无活跃墓碑记录。")
+        else:
+            for r in rows:
+                print(f"- {r['id']} [{r['kind']}/{r['entity'] or '-'}] ({r['deleted_at'][:10]}): {r['content']}  # {r['reason']}")
+        return 0
+    tid = (args.tombstone_id or "").strip()
+    if not tid:
+        print("错误：restore 必须指定 tombstone_id。", file=sys.stderr)
+        return 1
+    ok = ledger.restore(tid)
+    print(f"[millerled-memory tombstones] {'已解除封杀' if ok else '未找到活跃墓碑'}：{tid}")
+    return 0 if ok else 1
+
+
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    from adapters.claude_code import collect_claude_code
+    from adapters.codex import collect_codex
+    cfg = MemoryConfig.load(args.config)
+    store = MemoryStore(cfg)
+    root_p = Path(args.root) if args.root else None
+    results = []
+    if args.source in ("claude_code", "all"):
+        results.append(collect_claude_code(store, root=root_p if args.source == "claude_code" else None))
+    if args.source in ("codex", "all"):
+        results.append(collect_codex(store, root=root_p if args.source == "codex" else None))
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            print(f"[millerled-memory ingest:{r['source']}] files={r['files_scanned']} turns={r['turns_seen']} accepted={r['accepted']}")
+    return 0
+
+
 def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
     p_maint = subparsers.add_parser("maintain", help="执行夜间闭环维护：衰减沉底、冲突晋升、向量回填、熔断与视图编译")
     p_maint.add_argument("--config", default=None, help="指定 config.yaml 路径")
@@ -66,6 +183,36 @@ def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
     p_exp.add_argument("--config", default=None, help="指定 config.yaml 路径")
     p_exp.add_argument("--json", action="store_true", help="以 JSON 格式输出路径")
     p_exp.set_defaults(func=_cmd_export)
+
+    p_rev = subparsers.add_parser("review", help="审阅 T3 人工确认队列：list / approve / reject")
+    p_rev.add_argument("review_action", choices=["list", "approve", "reject"])
+    p_rev.add_argument("proposal_id", nargs="?", default=None, help="提案 ID（approve/reject 时必填）")
+    p_rev.add_argument("--promote", action="store_true", help="approve 后立即执行 maintain 晋升并重编视图")
+    p_rev.add_argument("--config", default=None, help="指定 config.yaml 路径")
+    p_rev.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rev.set_defaults(func=_cmd_review)
+
+    p_fgt = subparsers.add_parser("forget", help="显式遗忘指定记忆并写入防复活墓碑账本")
+    p_fgt.add_argument("record_id", help="要永久遗忘的主库 record_id")
+    p_fgt.add_argument("--reason", default="", help="删除/废弃原因")
+    p_fgt.add_argument("--no-export", action="store_true", help="不立即重编视图")
+    p_fgt.add_argument("--config", default=None, help="指定 config.yaml 路径")
+    p_fgt.add_argument("--json", action="store_true", help="JSON 输出")
+    p_fgt.set_defaults(func=_cmd_forget)
+
+    p_tmb = subparsers.add_parser("tombstones", help="管理显式删除账本：list / restore")
+    p_tmb.add_argument("tomb_action", choices=["list", "restore"])
+    p_tmb.add_argument("tombstone_id", nargs="?", default=None)
+    p_tmb.add_argument("--config", default=None)
+    p_tmb.add_argument("--json", action="store_true")
+    p_tmb.set_defaults(func=_cmd_tombstones)
+
+    p_ing = subparsers.add_parser("ingest", help="增量采集 Claude Code / Codex 本地会话日志送入暂存闸门")
+    p_ing.add_argument("--source", choices=["claude_code", "codex", "all"], default="all")
+    p_ing.add_argument("--root", default=None, help="可选自定义会话日志目录")
+    p_ing.add_argument("--config", default=None)
+    p_ing.add_argument("--json", action="store_true")
+    p_ing.set_defaults(func=_cmd_ingest)
 
 
 def main(argv: list[str] | None = None) -> int:

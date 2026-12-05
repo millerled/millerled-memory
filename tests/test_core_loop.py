@@ -262,3 +262,149 @@ def test_person_graph_alias_and_search_sources(tmp_path: Path) -> None:
 
     s = ret.search_sources("无人车电调释放脚本", search_mode="literal")
     assert s["count"] == 1 and s["matches"][0]["source_verified"] is True
+
+
+def test_handoff_staging_isolation_and_review_cli(tmp_path: Path) -> None:
+    from core.cli_commands import main as cli_main
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  data_dir: '{(tmp_path / 'data').as_posix()}'\n  export_dir: '{(tmp_path / 'views').as_posix()}'\n",
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    # 模拟写 handoff 到 staging.sqlite，main.sqlite 保持零写入
+    with store.connect_staging() as sconn:
+        sconn.execute(
+            "INSERT INTO handoffs (project, content, updated_at, version) VALUES ('proj-x', '交接内容 v1', '2026-12-05T00:00:00+00:00', 1)"
+        )
+    ret = Retriever(store)
+    h = ret.get_handoff("proj-x")
+    assert h is not None and h["content"] == "交接内容 v1"
+    with store.connect_main_ro() as mconn:
+        assert mconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0] == 0
+
+    # 测试 T3 提案通过 review CLI 批准并立即晋升
+    gate = WriteGate(store)
+    p = gate.propose(kind="preference", entity="theme", content="编辑器统一使用深色主题", source_agent="codex", session_id="s1", confidence=0.6)
+    assert p["route_tier"] == "T3_REVIEW"
+    assert cli_main(["review", "list", "--config", str(cfg_file)]) == 0
+    assert cli_main(["review", "approve", p["id"], "--promote", "--config", str(cfg_file)]) == 0
+    with store.connect_main_ro() as mconn:
+        assert mconn.execute("SELECT COUNT(*) FROM records WHERE entity = 'theme' AND status = 'active'").fetchone()[0] == 1
+
+
+def test_vector_cache_and_query_prefix(tmp_path: Path) -> None:
+    seen_inputs: list[str] = []
+    def fake_embed(texts: list[str]) -> list[list[float]]:
+        seen_inputs.extend(texts)
+        return [[1.0, 0.0] if ("持久化" in t or "PostgreSQL" in t) else [0.0, 1.0] for t in texts]
+
+    store = _make_store(tmp_path, vector_enabled=True)
+    emb = LocalEmbedder(enabled=True, query_prefix="QUERY: ", embed_fn=fake_embed)
+    gate = WriteGate(store)
+    maint = Maintainer(store, embedder=emb)
+    ret = Retriever(store, embedder=emb)
+
+    gate.propose(kind="decision", entity="db", content="底层选用 PostgreSQL 16", source_agent="claude-code", session_id="s1")
+    maint.run()
+
+    hits1 = ret.recall("持久化引擎", agent_id="codex", session_id="s2")
+    ver1 = ret._vec_cache_ver
+    hits2 = ret.recall("持久化引擎", agent_id="codex", session_id="s3")
+    assert hits1 and hits2 and "PostgreSQL 16" in hits1[0]["content"]
+    assert ret._vec_cache_ver == ver1
+    assert any(s.startswith("QUERY: ") for s in seen_inputs)
+
+
+def test_tombstone_prevents_resurrection_and_supports_restore(tmp_path: Path) -> None:
+    from core.cli_commands import main as cli_main
+    from core.tombstone import TombstoneLedger
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  data_dir: '{(tmp_path / 'data').as_posix()}'\n  export_dir: '{(tmp_path / 'views').as_posix()}'\n",
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    gate = WriteGate(store)
+    maint = Maintainer(store)
+    ret = Retriever(store)
+
+    # 1) 晋升一条记忆到主库
+    gate.propose(kind="workflow", entity="hermes", content="每天通过 Hermes 宿主同步个人记忆摘要", source_agent="claude-code", session_id="s1")
+    assert maint.run().promoted_count == 1
+    with store.connect_main_ro() as mconn:
+        rid = mconn.execute("SELECT id FROM records WHERE entity = 'hermes'").fetchone()["id"]
+
+    # 2) 使用 memoryctl forget 显式遗忘并落入墓碑账本
+    assert cli_main(["forget", rid, "--reason", "已弃用 Hermes", "--config", str(cfg_file)]) == 0
+    assert ret.recall("Hermes 宿主同步", agent_id="codex", session_id="s2") == []
+
+    # 3) 精确内容复活 -> 被 WriteGate 直接拦截
+    res_exact = gate.propose(kind="workflow", entity="hermes", content="每天通过 Hermes 宿主同步个人记忆摘要", source_agent="codex", session_id="s3")
+    assert res_exact["accepted"] is False and res_exact["reason"] == "blocked_tombstone"
+
+    # 4) 轻微改写借尸还魂 -> 仍被高相似墓碑拦截
+    res_sim = gate.propose(kind="workflow", entity="hermes", content="每天通过 Hermes 宿主同步个人记忆摘要脚本", source_agent="codex", session_id="s4")
+    assert res_sim["accepted"] is False and res_sim["reason"] == "blocked_tombstone"
+
+    # 5) 历史残留提案绕过 WriteGate 直接躺在 staging 里 -> 夜间 Maintainer 同样拦截清除
+    with store.connect_staging() as sconn:
+        sconn.execute(
+            """
+            INSERT INTO proposals (id, content_hash, kind, entity, content, tokens, evidence_quote,
+                source_agent, session_id, confidence, route_tier, mention_count, distinct_agents, created_at)
+            VALUES ('prop_zombie', 'fakehash', 'workflow', 'hermes', '每天通过 Hermes 宿主同步个人记忆摘要',
+                'hermes 每天 天通 通过 宿主 主同 同步 步个 个人 人记 记忆 忆摘 摘要', '', 'legacy', 's0', 0.9, 'T2_NIGHTLY', 1, '["legacy"]', '2026-12-05T00:00:00+00:00')
+            """
+        )
+    r_maint = maint.run()
+    assert r_maint.promoted_count == 0
+    with store.connect_staging() as sconn:
+        assert sconn.execute("SELECT COUNT(*) FROM proposals WHERE id = 'prop_zombie'").fetchone()[0] == 0
+
+    # 6) 解除墓碑后允许重新写入
+    tomb_id = TombstoneLedger(store).list_active()[0]["id"]
+    assert cli_main(["tombstones", "restore", tomb_id, "--config", str(cfg_file)]) == 0
+    res_ok = gate.propose(kind="workflow", entity="hermes", content="每天通过 Hermes 宿主同步个人记忆摘要", source_agent="codex", session_id="s5")
+    assert res_ok["accepted"] is True
+
+
+def test_deepsearch_query_rewrite_multi_query_rrf(tmp_path: Path) -> None:
+    from core.query_rewriter import QueryRewriter
+
+    store = _make_store(tmp_path, vector_enabled=False)
+    gate, maint = WriteGate(store), Maintainer(store)
+    gate.propose(kind="decision", entity="order_db", content="订单服务数据库最终选型 PostgreSQL 16", source_agent="claude-code", session_id="s1")
+    assert maint.run().promoted_count == 1
+
+    def fake_rewrite(q: str, entities: list[str]) -> list[str]:
+        assert "order_db" in entities
+        return ["PostgreSQL 数据库选型", "订单服务 数据库"]
+
+    rewriter = QueryRewriter(enabled=True, rewrite_fn=fake_rewrite)
+    ret = Retriever(store, rewriter=rewriter)
+
+    # 模糊无词法重叠查询 -> 首轮 0 命中 -> 自动触发改写 + Multi-Query RRF 命中 Top-1
+    hits = ret.recall("交易系统底层持久化引擎定了吗", agent_id="codex", session_id="s2")
+    assert len(hits) == 1
+    assert "PostgreSQL 16" in hits[0]["content"]
+    assert len(ret.last_rewritten_queries) == 2
+
+
+def test_deepsearch_query_rewrite_timeout_graceful_fallback(tmp_path: Path) -> None:
+    from core.query_rewriter import QueryRewriter
+
+    store = _make_store(tmp_path, vector_enabled=False)
+    gate, maint = WriteGate(store), Maintainer(store)
+    gate.propose(kind="decision", entity="cache", content="会话缓存采用 Redis Cluster", source_agent="claude-code", session_id="s1")
+    maint.run()
+
+    def failing_rewrite(q: str, entities: list[str]) -> list[str]:
+        raise TimeoutError("simulated 2.5s timeout")
+
+    ret = Retriever(store, rewriter=QueryRewriter(enabled=True, rewrite_fn=failing_rewrite))
+    # 即使改写器超时抛错，仍静默降级返回首轮结果，绝不崩溃
+    hits = ret.recall("Redis Cluster", agent_id="codex", session_id="s2")
+    assert len(hits) == 1 and "Redis Cluster" in hits[0]["content"]
+    assert ret.last_rewritten_queries == []

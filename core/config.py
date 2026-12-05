@@ -34,6 +34,16 @@ class MemoryConfig:
     vector_enabled: bool = False
     vector_model_name: str = "BAAI/bge-small-zh-v1.5"
     rrf_k: int = 60
+    vector_min_sim: float = 0.58
+    vector_fallback_sim: float = 0.52
+    vector_query_prefix: str = ""
+    rewrite_enabled: bool = False
+    rewrite_base_url: str = "https://api.deepseek.com/v1"
+    rewrite_api_key_env: str = "DEEPSEEK_API_KEY"
+    rewrite_model: str = "deepseek-chat"
+    rewrite_timeout_sec: float = 2.5
+    rewrite_min_hits: int = 2
+    rewrite_max_queries: int = 3
     legacy_hermes_enabled: bool = False
     raw: dict = field(default_factory=dict)
 
@@ -44,6 +54,7 @@ class MemoryConfig:
         st = data.get("storage", {})
         ret = data.get("retrieval", {})
         vec = ret.get("vector", {})
+        rw = ret.get("rewrite", {})
         data_dir = _expand(st.get("data_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/data}"))
         export_dir = _expand(st.get("export_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/views}"))
         vault_raw = str(os.environ.get("MILLERLED_OBSIDIAN_VAULT") or st.get("obsidian_vault", "")).strip()
@@ -59,6 +70,16 @@ class MemoryConfig:
             vector_enabled=bool(vec.get("enabled", False)),
             vector_model_name=str(vec.get("model_name", "BAAI/bge-small-zh-v1.5")),
             rrf_k=int(vec.get("rrf_k", 60)),
+            vector_min_sim=float(vec.get("min_vec_sim", 0.58)),
+            vector_fallback_sim=float(vec.get("fallback_vec_sim", 0.52)),
+            vector_query_prefix=str(vec.get("query_prefix", "")),
+            rewrite_enabled=bool(rw.get("enabled", False)),
+            rewrite_base_url=str(rw.get("base_url", "https://api.deepseek.com/v1")),
+            rewrite_api_key_env=str(rw.get("api_key_env", "DEEPSEEK_API_KEY")),
+            rewrite_model=str(rw.get("model", "deepseek-chat")),
+            rewrite_timeout_sec=float(rw.get("timeout_sec", 2.5)),
+            rewrite_min_hits=int(rw.get("min_hits_trigger", 2)),
+            rewrite_max_queries=int(rw.get("max_rewrites", 3)),
             legacy_hermes_enabled=bool(data.get("legacy_hermes", {}).get("enabled", False)),
             raw=data,
         )

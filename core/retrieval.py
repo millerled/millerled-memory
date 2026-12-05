@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from .embeddings import LocalEmbedder, cosine_similarity, unpack_vector
+from .query_rewriter import QueryRewriter
 from .store import MemoryStore
 
 _EN = re.compile(r"[a-z0-9_]+")
@@ -41,17 +42,37 @@ def tokenize_bilingual(text: str, *, drop_en_stopwords: bool = False) -> str:
 
 
 class Retriever:
-    def __init__(self, store: MemoryStore, embedder: LocalEmbedder | None = None):
+    def __init__(self, store: MemoryStore, embedder: LocalEmbedder | None = None, rewriter: QueryRewriter | None = None):
         self.store = store
         self.embedder = embedder or LocalEmbedder(
             enabled=store.cfg.vector_enabled,
             model_name=store.cfg.vector_model_name,
+            query_prefix=store.cfg.vector_query_prefix,
         )
+        self._vec_cache_ver: int = -1
+        self._vec_cache_rows: list[tuple[dict, list[float]]] = []
+        self._vec_cache_np = None
+        self.rewriter = rewriter or QueryRewriter(
+            enabled=store.cfg.rewrite_enabled,
+            base_url=store.cfg.rewrite_base_url,
+            api_key_env=store.cfg.rewrite_api_key_env,
+            model=store.cfg.rewrite_model,
+            timeout_sec=store.cfg.rewrite_timeout_sec,
+            max_rewrites=store.cfg.rewrite_max_queries,
+        )
+        self.last_rewritten_queries: list[str] = []
 
     def get_handoff(self, project: str) -> dict | None:
         proj = (project or "").strip()
         if not proj:
             return None
+        with self.store.connect_staging() as sconn:
+            row = sconn.execute(
+                "SELECT project, content, updated_at, version FROM handoffs WHERE project = ?",
+                (proj,),
+            ).fetchone()
+        if row:
+            return dict(row)
         with self.store.connect_main_ro() as conn:
             row = conn.execute(
                 "SELECT project, content, updated_at, version FROM handoffs WHERE project = ?",
@@ -59,7 +80,121 @@ class Retriever:
             ).fetchone()
         return dict(row) if row else None
 
+    def _load_vec_cache(self, conn) -> None:
+        ver = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        if ver == self._vec_cache_ver:
+            return
+        rows = conn.execute(
+            """
+            SELECT id, kind, entity, project, title, content,
+                   evidence_quote, source_path, observed_at,
+                   status, freshness_score, tier, embedding
+            FROM records
+            WHERE tier IN ('hot', 'warm') AND valid_to IS NULL AND embedding IS NOT NULL
+            """
+        ).fetchall()
+        parsed: list[tuple[dict, list[float]]] = []
+        for r in rows:
+            vec = unpack_vector(r["embedding"])
+            if vec:
+                rd = dict(r)
+                rd.pop("embedding", None)
+                parsed.append((rd, vec))
+        self._vec_cache_rows = parsed
+        self._vec_cache_ver = ver
+        self._vec_cache_np = None
+        if parsed:
+            try:
+                import numpy as np  # type: ignore
+                mat = np.asarray([v for _, v in parsed], dtype=np.float32)
+                norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                norms[norms == 0] = 1.0
+                self._vec_cache_np = mat / norms
+            except Exception:
+                self._vec_cache_np = None
+
+    def _expand_entity_hop(self, conn, seed_items: list[dict], *, allowed_tiers: tuple[str, ...], rrf_k: int) -> list[dict]:
+        """实体一跳扩展（Entity-Hop）：沿命中记录的 entity 捞出关联热/温层记录，增强跨会话多跳召回。"""
+        seed_ids = {it["id"] for it in seed_items}
+        seed_entities = [it["entity"] for it in seed_items[:3] if it.get("entity")]
+        if not seed_entities:
+            return []
+        ep = ",".join("?" for _ in seed_entities)
+        tp = ",".join("?" for _ in allowed_tiers)
+        rows = conn.execute(
+            f"""
+            SELECT id, kind, entity, project, title, content, evidence_quote,
+                   source_path, observed_at, status, freshness_score, tier
+            FROM records
+            WHERE entity IN ({ep}) AND tier IN ({tp}) AND valid_to IS NULL AND status = 'active'
+            ORDER BY freshness_score DESC
+            LIMIT 6
+            """,
+            (*seed_entities, *allowed_tiers),
+        ).fetchall()
+        extra: list[dict] = []
+        for idx_h, r in enumerate(rows, start=1):
+            if r["id"] in seed_ids:
+                continue
+            hop_score = round((0.45 / (rrf_k + idx_h)) * float(r["freshness_score"]), 6)
+            extra.append({**dict(r), "score": hop_score, "provisional": False, "entity_hop": True})
+        return extra
+
+    def _known_entities_hint(self) -> list[str]:
+        with self.store.connect_main_ro() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT entity FROM records WHERE valid_to IS NULL AND entity != '' LIMIT 25"
+            ).fetchall()
+        return [r["entity"] for r in rows]
+
     def recall(
+        self,
+        query: str,
+        *,
+        agent_id: str,
+        session_id: str,
+        top_k: int = 8,
+        include_warm: bool = False,
+        project: str = "",
+        min_vec_sim: float = 0.58,
+    ) -> list[dict]:
+        self.last_rewritten_queries = []
+        first_hits = self._recall_single(
+            query, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim
+        )
+        final_hits = first_hits
+
+        # 按需触发 DeepSearch 改写：仅在首轮命中数低于阈值且 rewriter 可用时执行
+        if self.rewriter.available and len(first_hits) < self.store.cfg.rewrite_min_hits:
+            sub_queries = self.rewriter.rewrite(query, known_entities=self._known_entities_hint())
+            if sub_queries:
+                self.last_rewritten_queries = sub_queries
+                rrf_k = max(1, int(self.store.cfg.rrf_k))
+                merged: dict[str, dict] = {}
+                rrf_scores: dict[str, float] = {}
+
+                all_passes = [first_hits] + [
+                    self._recall_single(
+                        sq, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim
+                    )
+                    for sq in sub_queries
+                ]
+                for pass_items in all_passes:
+                    for rank_idx, item in enumerate(pass_items, start=1):
+                        rid = item["id"]
+                        merged.setdefault(rid, item)
+                        fresh = float(item.get("freshness_score", 1.0))
+                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (rrf_k + rank_idx)) * fresh
+
+                final_hits = [
+                    {**merged[rid], "score": round(sc, 6)}
+                    for rid, sc in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+                ]
+
+        self._log_usage(final_hits, agent_id=agent_id, session_id=session_id)
+        return final_hits
+
+    def _recall_single(
         self,
         query: str,
         *,
@@ -128,35 +263,43 @@ class Retriever:
                     "provisional": False,
                 }
 
-            # 2) 第 2 路（可选）：本地 CPU 向量语义召回
+            # 2) 第 2 路（可选）：本地 CPU 向量语义召回（data_version 缓存 + NumPy 矩阵点乘）
             if self.embedder.available:
-                q_vec = self.embedder.embed_one(query)
+                q_vec = self.embedder.embed_one(query, is_query=True)
                 if q_vec:
-                    vsql = f"""
-                        SELECT id, kind, entity, project, title, content,
-                               evidence_quote, source_path, observed_at,
-                               status, freshness_score, tier, embedding
-                        FROM records
-                        WHERE tier IN ({placeholders}) AND valid_to IS NULL AND embedding IS NOT NULL
-                    """
-                    vparams: list = [*allowed_tiers]
-                    if proj_filter:
-                        vsql += " AND project = ?"
-                        vparams.append(proj_filter)
-                    vrows = conn.execute(vsql, vparams).fetchall()
+                    self._load_vec_cache(conn)
+                    eff_min = float(self.store.cfg.vector_min_sim) if min_vec_sim == 0.58 else float(min_vec_sim)
+                    fb_min = float(self.store.cfg.vector_fallback_sim)
+                    tier_set = set(allowed_tiers)
                     scored_all: list[tuple[float, dict]] = []
-                    for r in vrows:
-                        r_vec = unpack_vector(r["embedding"])
-                        if r_vec:
+                    if self._vec_cache_np is not None and self._vec_cache_rows:
+                        import numpy as np  # type: ignore
+                        qv = np.asarray(q_vec, dtype=np.float32)
+                        qn = float(np.linalg.norm(qv))
+                        if qn > 0:
+                            sims = self._vec_cache_np @ (qv / qn)
+                            for (rdict, _), sim_val in zip(self._vec_cache_rows, sims.tolist()):
+                                if rdict["tier"] not in tier_set:
+                                    continue
+                                if proj_filter and rdict.get("project") != proj_filter:
+                                    continue
+                                if sim_val >= fb_min:
+                                    scored_all.append((float(sim_val), dict(rdict)))
+                    else:
+                        for rdict, r_vec in self._vec_cache_rows:
+                            if rdict["tier"] not in tier_set:
+                                continue
+                            if proj_filter and rdict.get("project") != proj_filter:
+                                continue
                             sim = cosine_similarity(q_vec, r_vec)
-                            if sim >= 0.52:
-                                scored_all.append((sim, dict(r)))
+                            if sim >= fb_min:
+                                scored_all.append((sim, dict(rdict)))
                     scored_all.sort(key=lambda x: x[0], reverse=True)
                     scored_vec: list[tuple[float, dict]] = []
                     for idx_v, (sim, rdict) in enumerate(scored_all):
-                        if sim >= min_vec_sim:
+                        if sim >= eff_min:
                             scored_vec.append((sim, rdict))
-                        elif proj_filter and idx_v == 0 and sim >= 0.52:
+                        elif proj_filter and idx_v == 0 and sim >= fb_min:
                             second_sim = scored_all[1][0] if len(scored_all) > 1 else 0.0
                             if (sim - second_sim) >= 0.05:
                                 scored_vec.append((sim, rdict))
@@ -217,8 +360,13 @@ class Retriever:
                         })
 
         results.sort(key=lambda x: x["score"], reverse=True)
+        if results:
+            with self.store.connect_main_ro() as hconn:
+                hop_items = self._expand_entity_hop(hconn, results[:3], allowed_tiers=allowed_tiers, rrf_k=rrf_k)
+            if hop_items:
+                results.extend(hop_items)
+                results.sort(key=lambda x: x["score"], reverse=True)
         top_items = results[:top_k]
-        self._log_usage(top_items, agent_id=agent_id, session_id=session_id)
         return top_items
 
     def person_graph(

@@ -15,6 +15,17 @@ retrieval:
     enabled: false                # 安装 fastembed 后改为 true，即可开启 FTS5 + 本地向量双路 RRF
     model_name: "BAAI/bge-small-zh-v1.5"
     rrf_k: 60                     # 倒数排名融合平滑常数
+    min_vec_sim: 0.58             # 主向量召回相似度阈值（换模型可按需调整）
+    fallback_vec_sim: 0.52        # 项目过滤下 Top-1 兜底阈值
+    query_prefix: ""              # 可选查询前缀（如 bge-small-zh-v1.5 检索指令）
+  rewrite:
+    enabled: false                # 仅在首轮命中不足时按需触发 LLM 查询改写
+    base_url: "https://api.deepseek.com/v1"
+    api_key_env: "DEEPSEEK_API_KEY"
+    model: "deepseek-chat"
+    timeout_sec: 2.5              # 超时静默降级回首轮结果，绝不阻塞 MCP
+    min_hits_trigger: 2
+    max_rewrites: 3
 
 decay:
   base_half_life_days:

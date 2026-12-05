@@ -12,6 +12,7 @@ from core.config import MemoryConfig
 from core.maintainer import Maintainer
 from core.retrieval import tokenize_bilingual
 from core.store import MemoryStore
+from core.tombstone import TombstoneLedger
 
 
 def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: bool = True) -> dict:
@@ -19,6 +20,8 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         raise FileNotFoundError(f"Legacy DB not found: {legacy_db}")
 
     store = MemoryStore(cfg)
+    tombstones = TombstoneLedger(store)
+    skipped_tombstones = 0
     src = sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)
     src.row_factory = sqlite3.Row
 
@@ -70,6 +73,9 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         pinned = 1 if (not is_sup and r["kind"] in ("rule", "constraint")) else 0
 
         toks = tokenize_bilingual(" ".join([proj, title, stmt, " ".join(ent_labels)]))
+        if tombstones.match(kind=kind, entity=entity, content=content, tokens=tokens, record_id=rec_id):
+            skipped_tombstones += 1
+            continue
         v2_records.append(
             (
                 r["id"], r["kind"], first_ent, stmt, toks, quote, "v1-migrated",
@@ -101,10 +107,11 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         dst.executemany("INSERT OR REPLACE INTO entities (id, label, type) VALUES (?, ?, ?)", entities)
         dst.executemany("INSERT OR REPLACE INTO aliases (from_id, to_id, confirmation_source) VALUES (?, ?, ?)", aliases)
         dst.executemany("INSERT OR IGNORE INTO record_entities (record_id, entity_id) VALUES (?, ?)", v2_rec_ents)
-        dst.executemany(
-            "INSERT OR REPLACE INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
-            handoffs,
-        )
+        with store.connect_staging() as stg:
+            stg.executemany(
+                "INSERT OR REPLACE INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
+                handoffs,
+            )
 
     vec_count = 0
     if compute_vectors and cfg.vector_enabled:

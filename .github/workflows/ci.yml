@@ -7,4 +7,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --dev
-      - run: uv run pytest tests/test_core_loop.py -v
+      - run: uv run pytest tests/test_core_loop.py tests/test_golden_regression.py -v
