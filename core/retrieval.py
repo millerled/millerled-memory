@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from .embeddings import LocalEmbedder, cosine_similarity, unpack_vector
+from .lessons import is_error_like_query, match_error_signatures, parse_lesson_meta
 from .query_rewriter import QueryRewriter
 from .store import MemoryStore
 
@@ -88,7 +89,7 @@ class Retriever:
             """
             SELECT id, kind, entity, project, title, content,
                    evidence_quote, source_path, observed_at,
-                   status, freshness_score, tier, embedding
+                   status, freshness_score, tier, meta_json, embedding
             FROM records
             WHERE tier IN ('hot', 'warm') AND valid_to IS NULL AND embedding IS NOT NULL
             """
@@ -124,7 +125,7 @@ class Retriever:
         rows = conn.execute(
             f"""
             SELECT id, kind, entity, project, title, content, evidence_quote,
-                   source_path, observed_at, status, freshness_score, tier
+                   source_path, observed_at, status, freshness_score, tier, meta_json
             FROM records
             WHERE entity IN ({ep}) AND tier IN ({tp}) AND valid_to IS NULL AND status = 'active'
             ORDER BY freshness_score DESC
@@ -157,10 +158,11 @@ class Retriever:
         include_warm: bool = False,
         project: str = "",
         min_vec_sim: float = 0.58,
+        kinds: list[str] | None = None,
     ) -> list[dict]:
         self.last_rewritten_queries = []
         first_hits = self._recall_single(
-            query, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim
+            query, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim, kinds=kinds
         )
         final_hits = first_hits
 
@@ -175,7 +177,7 @@ class Retriever:
 
                 all_passes = [first_hits] + [
                     self._recall_single(
-                        sq, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim
+                        sq, top_k=top_k, include_warm=include_warm, project=project, min_vec_sim=min_vec_sim, kinds=kinds
                     )
                     for sq in sub_queries
                 ]
@@ -204,6 +206,7 @@ class Retriever:
         top_k: int = 8,
         include_warm: bool = False,
         min_vec_sim: float = 0.56,
+        kinds: list[str] | None = None,
     ) -> list[dict]:
         q_tokens = tokenize_bilingual(question_anchor(query), drop_en_stopwords=True).split()
         if not q_tokens:
@@ -217,6 +220,8 @@ class Retriever:
         placeholders = ",".join("?" for _ in allowed_tiers)
         rrf_k = max(1, int(self.store.cfg.rrf_k))
         proj_filter = (project or "").strip()
+        kind_filter = {k.strip().lower() for k in (kinds or []) if k and k.strip()}
+        err_intent = is_error_like_query(query)
 
         candidates: dict[str, dict] = {}
         fts_ranks: dict[str, int] = {}
@@ -227,7 +232,7 @@ class Retriever:
             sql = f"""
                 SELECT r.id, r.kind, r.entity, r.project, r.title, r.content, r.tokens,
                        r.evidence_quote, r.source_path, r.observed_at,
-                       r.status, r.freshness_score, r.tier, bm25(records_fts) AS bm25_rank
+                       r.status, r.freshness_score, r.tier, r.meta_json, bm25(records_fts) AS bm25_rank
                 FROM records_fts f
                 JOIN records r ON r.id = f.id
                 WHERE records_fts MATCH ? AND r.tier IN ({placeholders}) AND r.valid_to IS NULL
@@ -236,6 +241,10 @@ class Retriever:
             if proj_filter:
                 sql += " AND r.project = ?"
                 params.append(proj_filter)
+            if kind_filter:
+                kp = ",".join("?" for _ in kind_filter)
+                sql += f" AND r.kind IN ({kp})"
+                params.extend(sorted(kind_filter))
             sql += " ORDER BY bm25_rank ASC LIMIT ?"
             params.append(top_k * 3)
 
@@ -283,6 +292,8 @@ class Retriever:
                                     continue
                                 if proj_filter and rdict.get("project") != proj_filter:
                                     continue
+                                if kind_filter and (rdict.get("kind") or "").lower() not in kind_filter:
+                                    continue
                                 if sim_val >= fb_min:
                                     scored_all.append((float(sim_val), dict(rdict)))
                     else:
@@ -290,6 +301,8 @@ class Retriever:
                             if rdict["tier"] not in tier_set:
                                 continue
                             if proj_filter and rdict.get("project") != proj_filter:
+                                continue
+                            if kind_filter and (rdict.get("kind") or "").lower() not in kind_filter:
                                 continue
                             sim = cosine_similarity(q_vec, r_vec)
                             if sim >= fb_min:
@@ -324,6 +337,7 @@ class Retriever:
             fresh = float(item["freshness_score"])
             hay = f"{item.get('title', '')} {item.get('content', '')}".lower()
             exact_hits = sum(1 for w in ascii_terms if w in hay)
+            sig_hits = match_error_signatures(query, item.get("meta_json")) if item.get("kind") == "lesson" else 0
             if use_rrf:
                 rrf = 0.0
                 if rid in fts_ranks:
@@ -331,10 +345,19 @@ class Retriever:
                 if rid in vec_ranks:
                     rrf += 1.0 / (rrf_k + vec_ranks[rid])
                 rrf += 0.008 * exact_hits
+                if sig_hits:
+                    rrf += 0.012 * sig_hits
                 final_score = rrf * fresh
             else:
-                final_score = (float(item["lex_score"]) + 0.15 * exact_hits) * fresh
-            results.append({**item, "score": round(final_score, 6)})
+                final_score = (float(item["lex_score"]) + 0.15 * exact_hits + 0.25 * sig_hits) * fresh
+            if item.get("kind") == "lesson" and (err_intent or sig_hits > 0):
+                final_score *= 1.35
+            rec_out = {**item, "score": round(final_score, 6), "signature_hits": sig_hits}
+            if item.get("kind") == "lesson":
+                parsed_lesson = parse_lesson_meta(item.get("meta_json"))
+                if parsed_lesson:
+                    rec_out["lesson"] = parsed_lesson
+            results.append(rec_out)
 
         # 4) 联合读取 T1 即时生效提案（带 [provisional] 标签）
         if self.store.cfg.include_provisional:
@@ -345,25 +368,41 @@ class Retriever:
                 if proj_filter:
                     psql += " AND project = ?"
                     pparams.append(proj_filter)
+                if kind_filter:
+                    kp = ",".join("?" for _ in kind_filter)
+                    psql += f" AND kind IN ({kp})"
+                    pparams.extend(sorted(kind_filter))
                 for p in sconn.execute(psql, pparams).fetchall():
                     p_set = set(p["tokens"].split())
                     overlap = len(q_set & p_set) / max(1, len(q_set))
-                    if overlap >= 0.25:
-                        prov_score = (1.0 / (rrf_k + 2) * 0.85) if use_rrf else (overlap * 0.85)
-                        results.append({
+                    p_meta = p["meta_json"] if "meta_json" in p.keys() else ""
+                    sig_hits = match_error_signatures(query, p_meta) if p["kind"] == "lesson" else 0
+                    if overlap >= 0.25 or sig_hits > 0:
+                        prov_score = (1.0 / (rrf_k + 2) * 0.85) if use_rrf else ((overlap + 0.25 * sig_hits) * 0.85)
+                        if p["kind"] == "lesson" and (err_intent or sig_hits > 0):
+                            prov_score *= 1.35
+                        prov_item = {
                             "id": p["id"], "kind": p["kind"], "entity": p["entity"],
                             "project": p["project"] or "", "title": p["content"][:32],
                             "content": p["content"], "evidence_quote": p["evidence_quote"],
                             "source_path": "", "observed_at": p["created_at"][:10],
                             "status": "provisional", "freshness_score": 0.85,
                             "tier": "hot", "score": round(prov_score, 6), "provisional": True,
-                        })
+                            "meta_json": p_meta, "signature_hits": sig_hits,
+                        }
+                        if p["kind"] == "lesson":
+                            parsed_lesson = parse_lesson_meta(p_meta)
+                            if parsed_lesson:
+                                prov_item["lesson"] = parsed_lesson
+                        results.append(prov_item)
 
         results.sort(key=lambda x: x["score"], reverse=True)
         if results:
             with self.store.connect_main_ro() as hconn:
                 hop_items = self._expand_entity_hop(hconn, results[:3], allowed_tiers=allowed_tiers, rrf_k=rrf_k)
             if hop_items:
+                if kind_filter:
+                    hop_items = [it for it in hop_items if (it.get("kind") or "").lower() in kind_filter]
                 results.extend(hop_items)
                 results.sort(key=lambda x: x["score"], reverse=True)
         top_items = results[:top_k]

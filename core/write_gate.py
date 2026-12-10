@@ -5,6 +5,12 @@ import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from .lessons import (
+    build_lesson_content,
+    build_lesson_meta_json,
+    build_lesson_payload,
+    default_lesson_slot_key,
+)
 from .retrieval import tokenize_bilingual
 from .store import MemoryStore
 from .tombstone import TombstoneLedger
@@ -47,9 +53,10 @@ class WriteGate:
         override_tombstone: bool = False,
         project: str = "",
         slot_key: str = "",
+        meta_json: str = "",
     ) -> dict:
         # 闸门 1：明文凭证硬拦截
-        if has_credential(content) or has_credential(evidence_quote):
+        if has_credential(content) or has_credential(evidence_quote) or has_credential(meta_json):
             return {"accepted": False, "reason": "blocked_credential"}
 
         # 闸门 1.5：显式删除账本防复活拦截
@@ -80,8 +87,8 @@ class WriteGate:
                 )
                 return {"accepted": True, "id": existing["id"], "route_tier": new_tier, "merged": True}
 
-            # 闸门 3：T1 / T2 / T3 分级路由
-            if kind in ("rule", "constraint", "handoff") or explicit_user_intent:
+            # 闸门 3：T1 / T2 / T3 分级路由（高置信已验证避坑 lesson 即时生效）
+            if kind in ("rule", "constraint", "handoff") or explicit_user_intent or (kind == "lesson" and confidence >= 0.85):
                 route_tier = "T1_PROVISIONAL"
             elif kind in ("relation", "preference") and confidence < 0.85:
                 route_tier = "T3_REVIEW"
@@ -90,20 +97,77 @@ class WriteGate:
 
             pid = f"prop_{uuid.uuid4().hex[:12]}"
             expires = (now + timedelta(days=7)).isoformat() if route_tier == "T1_PROVISIONAL" else None
-            toks = tokenize_bilingual(f"{project} {entity} {content}")
+            extra_toks = ""
+            if meta_json:
+                try:
+                    md = json.loads(meta_json)
+                    if isinstance(md, dict):
+                        extra_toks = " ".join(str(x) for x in (md.get("error_signatures") or []))
+                except Exception:
+                    pass
+            toks = tokenize_bilingual(f"{project} {entity} {content} {extra_toks}")
             conn.execute(
                 """
                 INSERT INTO proposals
                 (id, content_hash, kind, entity, content, tokens, evidence_quote,
                  source_agent, session_id, confidence, route_tier, distinct_agents, created_at, expires_at,
-                 project, slot_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 project, slot_key, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid, chash, kind, entity, content.strip(), toks,
                     evidence_quote.strip(), source_agent, session_id, confidence,
                     route_tier, json.dumps([source_agent]), now.isoformat(), expires,
-                    project.strip(), slot_key.strip().lower(),
+                    project.strip(), slot_key.strip().lower(), meta_json.strip(),
                 ),
             )
             return {"accepted": True, "id": pid, "route_tier": route_tier, "merged": False}
+
+    def propose_lesson(
+        self,
+        *,
+        trigger: str,
+        root_cause: str,
+        fix_steps: str | list[str],
+        source_agent: str,
+        session_id: str,
+        avoid: str = "",
+        error_signatures: list[str] | None = None,
+        scope: str = "",
+        project: str = "",
+        entity: str = "",
+        slot_key: str = "",
+        evidence_quote: str = "",
+        confidence: float = 0.88,
+        explicit_user_intent: bool = True,
+        override_tombstone: bool = False,
+    ) -> dict:
+        payload = build_lesson_payload(
+            trigger=trigger,
+            root_cause=root_cause,
+            fix_steps=fix_steps,
+            avoid=avoid,
+            error_signatures=error_signatures,
+            scope=scope,
+        )
+        content = build_lesson_content(payload)
+        meta_json = build_lesson_meta_json(payload)
+        eff_slot = slot_key.strip().lower() if slot_key.strip() else default_lesson_slot_key(project, trigger, entity)
+        res = self.propose(
+            kind="lesson",
+            content=content,
+            source_agent=source_agent,
+            session_id=session_id,
+            entity=entity or scope,
+            evidence_quote=evidence_quote,
+            explicit_user_intent=explicit_user_intent,
+            confidence=confidence,
+            override_tombstone=override_tombstone,
+            project=project,
+            slot_key=eff_slot,
+            meta_json=meta_json,
+        )
+        if res.get("accepted"):
+            res["slot_key"] = eff_slot
+            res["error_signatures"] = payload["error_signatures"]
+        return res

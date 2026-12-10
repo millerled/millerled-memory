@@ -35,6 +35,7 @@ decay:
     workflow: 180
     preference: 365
     relation: 365
+    lesson: 365
   exempt_kinds: ["rule", "constraint"]  # 红线豁免零引用衰减
   rehearsal_cap: 3.0
   hot_threshold: 0.40
@@ -43,6 +44,11 @@ decay:
 guardrails:
   max_auto_promote_per_run: 20    # 单晚自动晋升熔断阈值
   max_demote_ratio_per_run: 0.15  # 单晚沉底占比熔断阈值
+
+hook:
+  min_score: 0.65                 # Hook 动态召回最低分（纯中文 FTS5 友好）
+  min_freshness: 0.40             # Hook 动态召回最低新鲜度
+  antigravity_inject_resident: true # Antigravity 首轮自动注入一次 RESIDENT.md
 
 legacy_hermes:
   enabled: false                  # 原 Hermes 文件原样保留，但默认彻底冻结不加载

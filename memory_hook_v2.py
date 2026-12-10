@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.compiler import ViewCompiler, _one_line, _parse_iso_safe
 from core.config import MemoryConfig
 from core.embeddings import LocalEmbedder
+from core.lessons import is_error_like_query
 from core.query_rewriter import QueryRewriter
 from core.retrieval import Retriever
 from core.store import MemoryStore
@@ -54,10 +56,10 @@ def _load_state(path: Path) -> dict:
 def _save_state(path: Path, state: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        for key in ("antigravity_prompts", "codex_sessions"):
+        for key in ("antigravity_prompts", "antigravity_sessions", "codex_sessions"):
             if isinstance(state.get(key), list) and len(state[key]) > 200:
                 state[key] = state[key][-200:]
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
     except Exception:
@@ -73,20 +75,35 @@ def _load_resident(store: MemoryStore) -> str:
     return ""
 
 
+def _load_merged_handoffs(store: MemoryStore) -> list[dict]:
+    """合并 main.sqlite 与 staging.sqlite 的 handoffs（同名项目由 staging 覆盖主库）。"""
+    handoff_map: dict[str, dict] = {}
+    with store.connect_main_ro() as mconn:
+        for r in mconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall():
+            d = dict(r)
+            proj = (d.get("project") or "").strip()
+            if proj:
+                handoff_map[proj] = d
+    with store.connect_staging() as sconn:
+        for r in sconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall():
+            d = dict(r)
+            proj = (d.get("project") or "").strip()
+            if proj:
+                handoff_map[proj] = d
+    return list(handoff_map.values())
+
+
 def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> str:
     now = datetime.now(timezone.utc)
     cutoff_45d = now - timedelta(days=45)
     prompt_low = prompt.lower()
     cwd_name = Path(cwd).name.strip().lower() if cwd else ""
+    min_score = float(store.cfg.hook_min_score)
+    min_freshness = float(store.cfg.hook_min_freshness)
+    err_intent = is_error_like_query(prompt)
 
     handoff_blocks: list[str] = []
-    with store.connect_staging() as sconn:
-        hrows = [dict(r) for r in sconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall()]
-    if not hrows:
-        with store.connect_main_ro() as mconn:
-            hrows = [dict(r) for r in mconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall()]
-
-    for h in hrows:
+    for h in _load_merged_handoffs(store):
         proj = (h.get("project") or "").strip()
         if not proj:
             continue
@@ -108,24 +125,34 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
         embedder=LocalEmbedder(enabled=False),
         rewriter=QueryRewriter(enabled=False),
     )
-    raw_hits = retriever._recall_single(prompt, top_k=3, include_warm=False)
-    filtered_hits = [
-        it
-        for it in raw_hits
-        if it.get("provisional")
-        or (float(it.get("score", 0.0)) >= 0.82 and float(it.get("freshness_score", 0.0)) >= 0.40)
-    ]
+    # 有意直调 _recall_single 而非 recall()：避免 Hook 自动触发污染 usage.sqlite 的 recalled 计数
+    raw_hits = retriever._recall_single(prompt, top_k=5 if err_intent else 3, include_warm=False)
+    filtered_hits: list[dict] = []
+    for it in raw_hits:
+        score = float(it.get("score", 0.0))
+        fresh = float(it.get("freshness_score", 0.0))
+        is_lesson = it.get("kind") == "lesson"
+        sig_hits = int(it.get("signature_hits") or 0)
+        eff_min = (min_score * 0.85) if (is_lesson and (err_intent or sig_hits > 0)) else min_score
+        if it.get("provisional") or (score >= eff_min and fresh >= min_freshness):
+            filtered_hits.append(it)
 
     mem_blocks: list[str] = []
     for it in filtered_hits[:3]:
         content = it.get("content") or ""
         if has_credential(content):
             continue
-        prefix = "[provisional] " if it.get("provisional") else ""
+        tags: list[str] = []
+        if it.get("kind") == "lesson":
+            tags.append("[避坑]")
+        if it.get("provisional"):
+            tags.append("[provisional]")
+        prefix = (" ".join(tags) + " ") if tags else ""
         scope = it.get("project") or it.get("entity") or it.get("kind") or "memory"
         obs = (it.get("observed_at") or "")[:10]
         dt_part = f", {obs}" if obs else ""
-        mem_blocks.append(f"- {prefix}**[{scope}{dt_part}]**: {_one_line(content, 220)}")
+        limit = 320 if it.get("kind") == "lesson" else 220
+        mem_blocks.append(f"- {prefix}**[{scope}{dt_part}]**: {_one_line(content, limit)}")
 
     if not handoff_blocks and not mem_blocks:
         return ""
@@ -195,6 +222,14 @@ def run_hook(
         resident = _load_resident(store)
         if not resident:
             return "", None
+        if client == "antigravity":
+            conv_id = str(payload.get("conversationId") or "").strip()
+            if conv_id:
+                state = _load_state(state_path)
+                ag_sessions = state.setdefault("antigravity_sessions", [])
+                if conv_id not in ag_sessions:
+                    ag_sessions.append(conv_id)
+                    _save_state(state_path, state)
         return f"[millerled 常驻记忆卡]\n{resident}", None
 
     prompt = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
@@ -204,19 +239,36 @@ def run_hook(
         conv_id = str(payload.get("conversationId") or "default")
         if _is_noise_prompt(prompt):
             return "", None
+        chunks: list[str] = []
         state = _load_state(state_path)
-        seen = state.setdefault("antigravity_prompts", [])
-        dedup_key = f"{conv_id}:{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:16]}"
-        if dedup_key in seen:
-            return "", None
-        seen.append(dedup_key)
-        _save_state(state_path, state)
-        dyn = _build_dynamic_context(store, prompt, cwd=cwd)
-        return dyn, None
+        state_dirty = False
+
+        if cfg.hook_antigravity_inject_resident:
+            ag_sessions = state.setdefault("antigravity_sessions", [])
+            if conv_id not in ag_sessions:
+                resident = _load_resident(store)
+                if resident:
+                    chunks.append(f"[millerled 常驻记忆卡]\n{resident}")
+                ag_sessions.append(conv_id)
+                state_dirty = True
+
+        if not _is_noise_prompt(prompt):
+            seen = state.setdefault("antigravity_prompts", [])
+            dedup_key = f"{conv_id}:{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:16]}"
+            if dedup_key not in seen:
+                seen.append(dedup_key)
+                state_dirty = True
+                dyn = _build_dynamic_context(store, prompt, cwd=cwd)
+                if dyn:
+                    chunks.append(dyn)
+
+        if state_dirty:
+            _save_state(state_path, state)
+        return "\n\n".join(chunks), None
 
     if client == "codex":
         sid = str(payload.get("session_id") or payload.get("thread_id") or "").strip()
-        chunks: list[str] = []
+        chunks = []
         if sid:
             state = _load_state(state_path)
             codex_seen = state.setdefault("codex_sessions", [])

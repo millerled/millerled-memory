@@ -44,6 +44,9 @@ class MemoryConfig:
     rewrite_timeout_sec: float = 2.5
     rewrite_min_hits: int = 2
     rewrite_max_queries: int = 3
+    hook_min_score: float = 0.65
+    hook_min_freshness: float = 0.40
+    hook_antigravity_inject_resident: bool = True
     legacy_hermes_enabled: bool = False
     raw: dict = field(default_factory=dict)
 
@@ -55,6 +58,7 @@ class MemoryConfig:
         ret = data.get("retrieval", {})
         vec = ret.get("vector", {})
         rw = ret.get("rewrite", {})
+        hk = data.get("hook", {})
         data_dir = _expand(st.get("data_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/data}"))
         export_dir = _expand(st.get("export_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/views}"))
         vault_raw = str(os.environ.get("MILLERLED_OBSIDIAN_VAULT") or st.get("obsidian_vault", "")).strip()
@@ -80,6 +84,9 @@ class MemoryConfig:
             rewrite_timeout_sec=float(rw.get("timeout_sec", 2.5)),
             rewrite_min_hits=int(rw.get("min_hits_trigger", 2)),
             rewrite_max_queries=int(rw.get("max_rewrites", 3)),
+            hook_min_score=float(hk.get("min_score", 0.65)),
+            hook_min_freshness=float(hk.get("min_freshness", 0.40)),
+            hook_antigravity_inject_resident=bool(hk.get("antigravity_inject_resident", True)),
             legacy_hermes_enabled=bool(data.get("legacy_hermes", {}).get("enabled", False)),
             raw=data,
         )

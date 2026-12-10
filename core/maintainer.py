@@ -26,6 +26,7 @@ DEFAULT_HALF_LIFE = {
     "workflow": 180.0,
     "preference": 365.0,
     "relation": 365.0,
+    "lesson": 365.0,
 }
 
 SINGLE_SLOT_KINDS = {"decision", "preference", "status", "workflow"}
@@ -248,13 +249,14 @@ class Maintainer:
                         INSERT INTO records
                         (id, kind, entity, content, tokens, evidence_quote, source_agent,
                          status, pinned, valid_from, created_at, freshness_score, tier, embedding,
-                         project, title, observed_at, slot_key)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 1.0, 'hot', ?, ?, ?, ?, ?)
+                         project, title, observed_at, slot_key, meta_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 1.0, 'hot', ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             new_id, p["kind"], p["entity"], p["content"], p["tokens"],
                             p["evidence_quote"], p["source_agent"], pinned, now_iso, now_iso, emb_blob,
                             p.get("project") or "", p["content"][:32], now_iso[:10], p.get("slot_key") or "",
+                            p.get("meta_json") or "",
                         ),
                     )
                     mconn.execute("INSERT INTO records_fts (id, tokens) VALUES (?, ?)", (new_id, p["tokens"]))

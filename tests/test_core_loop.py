@@ -617,3 +617,167 @@ def test_archive_index_view_and_slot_key_normalization(tmp_path: Path) -> None:
     idx_txt = written["ARCHIVE_INDEX.md"].read_text(encoding="utf-8")
     assert "`00-CORE`" in idx_txt and "`04-PEOPLE`" in idx_txt
     assert "core.db_safety" in idx_txt
+
+
+def test_memory_hook_v2_merges_main_and_staging_handoffs_and_min_score(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from memory_hook_v2 import run_hook
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        (
+            f"storage:\n"
+            f"  data_dir: '{(tmp_path / 'data').as_posix()}'\n"
+            f"  export_dir: '{(tmp_path / 'views').as_posix()}'\n"
+            f"retrieval:\n"
+            f"  vector:\n"
+            f"    enabled: false\n"
+            f"hook:\n"
+            f"  min_score: 0.60\n"
+            f"  antigravity_inject_resident: true\n"
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # main.sqlite 存 ProjectAlpha，staging.sqlite 存 ProjectBeta
+    with store.connect_main_rw() as mconn:
+        mconn.execute(
+            "INSERT INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
+            ("ProjectAlpha", "主库里的 Alpha 交接：已完成接口联调，下一步做灰度发布", now_iso),
+        )
+    with store.connect_staging() as sconn:
+        sconn.execute(
+            "INSERT INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
+            ("ProjectBeta", "暂存区里的 Beta 交接：正在迁移数据库脚本", now_iso),
+        )
+
+    # 即使 staging 非空，查 ProjectAlpha 也必须能命中 main.sqlite 里的交接
+    out_alpha, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"prompt": "帮我看看 ProjectAlpha 现在的交接进度"},
+    )
+    assert "ProjectAlpha" in out_alpha and "灰度发布" in out_alpha
+
+    # Antigravity 首轮注入 RESIDENT.md + 动态召回，同 conversationId 第二条不同 prompt 不再重复注入 RESIDENT.md
+    ag1, _ = run_hook(
+        cfg_path=cfg_file,
+        client="antigravity",
+        event_kind="pre_invocation",
+        payload={"conversationId": "ag-conv-1", "lastUserInput": "检查 ProjectAlpha 的发布进度"},
+    )
+    assert "[millerled 常驻记忆卡]" in ag1 and "灰度发布" in ag1
+    ag2, _ = run_hook(
+        cfg_path=cfg_file,
+        client="antigravity",
+        event_kind="pre_invocation",
+        payload={"conversationId": "ag-conv-1", "lastUserInput": "那 ProjectBeta 目前做到哪一步了"},
+    )
+    assert "[millerled 常驻记忆卡]" not in ag2 and "迁移数据库脚本" in ag2
+
+    # Antigravity 若先触发 SessionStart，则紧接着的 PreInvocation 不再重复注入 RESIDENT.md
+    ag_ss, _ = run_hook(
+        cfg_path=cfg_file,
+        client="antigravity",
+        event_kind="session_start",
+        payload={"conversationId": "ag-conv-2"},
+    )
+    assert "[millerled 常驻记忆卡]" in ag_ss
+    ag_pi, _ = run_hook(
+        cfg_path=cfg_file,
+        client="antigravity",
+        event_kind="pre_invocation",
+        payload={"conversationId": "ag-conv-2", "lastUserInput": "检查 ProjectAlpha 的发布进度"},
+    )
+    assert "[millerled 常驻记忆卡]" not in ag_pi and "灰度发布" in ag_pi
+
+
+def test_lesson_procedural_memory_error_boost_view_and_hook(tmp_path: Path) -> None:
+    from memory_hook_v2 import run_hook
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        (
+            f"storage:\n"
+            f"  data_dir: '{(tmp_path / 'data').as_posix()}'\n"
+            f"  export_dir: '{(tmp_path / 'views').as_posix()}'\n"
+            f"retrieval:\n"
+            f"  vector:\n"
+            f"    enabled: false\n"
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    gate, maint, ret = WriteGate(store), Maintainer(store), Retriever(store)
+
+    # 1) 凭证硬拦截同样覆盖 lesson 的 meta_json / fix_steps
+    blocked = gate.propose_lesson(
+        trigger="401 Unauthorized",
+        root_cause="令牌失效",
+        fix_steps=["重新导出 sk-secretkey1234567890"],
+        source_agent="claude-code",
+        session_id="s-sec",
+    )
+    assert blocked["accepted"] is False and blocked["reason"] == "blocked_credential"
+
+    # 2) 写入一条普通笔记 + 一条程序性避坑记忆（均含 SQLite / locked 关键词）
+    gate.propose(
+        kind="decision",
+        entity="sqlite",
+        project="MemoryCore",
+        content="MemoryCore 使用 SQLite WAL 模式存储本地记忆数据并定期检查 locked 状态",
+        source_agent="claude-code",
+        session_id="s1",
+    )
+    res_lesson = gate.propose_lesson(
+        trigger="Windows 多进程访问 SQLite 报 sqlite3.OperationalError: database is locked",
+        root_cause="未设置 busy_timeout 且在只读连接与写连接并发切换时缺少重试",
+        fix_steps=["连接初始化执行 PRAGMA busy_timeout=5000", "只读场景显式用 ?mode=ro 挂载"],
+        avoid="不要在多个 Agent 间共享同一个未加锁的写连接",
+        error_signatures=["OperationalError", "database is locked", "SQLITE_BUSY"],
+        project="MemoryCore",
+        entity="sqlite",
+        source_agent="claude-code",
+        session_id="s2",
+    )
+    assert res_lesson["accepted"] is True and res_lesson["route_tier"] == "T1_PROVISIONAL"
+    assert "OperationalError" in res_lesson["error_signatures"]
+
+    # 3) 晋升后保留 meta_json，遇到同类报错查询时 lesson 排在普通 decision 之前
+    receipt = maint.run()
+    assert receipt.promoted_count == 2
+
+    hits = ret.recall(
+        "跑脚本报错 sqlite3.OperationalError: database is locked 怎么修",
+        agent_id="codex",
+        session_id="s3",
+        top_k=5,
+    )
+    assert hits and hits[0]["kind"] == "lesson"
+    assert hits[0].get("lesson", {}).get("root_cause")
+    assert hits[0].get("signature_hits", 0) >= 2
+
+    # 4) 支持按 kinds=['lesson'] 精确过滤
+    only_lessons = ret.recall(
+        "SQLite WAL 模式",
+        agent_id="codex",
+        session_id="s4",
+        kinds=["lesson"],
+    )
+    assert all(h["kind"] == "lesson" for h in only_lessons)
+
+    # 5) ViewCompiler 输出 LESSONS.md，Hook 遇到报错自动带 [避坑] 注入
+    views = ViewCompiler(store).compile_all()
+    assert "LESSONS.md" in views
+    lessons_md = views["LESSONS.md"].read_text(encoding="utf-8")
+    assert "PRAGMA busy_timeout=5000" in lessons_md and "MemoryCore" in lessons_md
+
+    hook_out, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"prompt": "又遇到 OperationalError: database is locked 报错了"},
+    )
+    assert "[避坑]" in hook_out and "busy_timeout=5000" in hook_out

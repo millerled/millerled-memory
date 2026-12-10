@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from .lessons import parse_lesson_meta
 from .store import MemoryStore
 
 
@@ -336,6 +337,71 @@ class ViewCompiler:
 
         return "\n".join(lines) + "\n"
 
+    def compile_lessons(self) -> str:
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        with self.store.connect_main_ro() as mconn:
+            rows = [
+                dict(r)
+                for r in mconn.execute(
+                    """
+                    SELECT id, entity, project, content, slot_key, freshness_score, tier, observed_at, created_at, meta_json
+                    FROM records
+                    WHERE valid_to IS NULL AND status = 'active' AND kind = 'lesson'
+                    ORDER BY freshness_score DESC, created_at DESC
+                    """
+                ).fetchall()
+            ]
+        with self.store.connect_staging() as sconn:
+            prov_rows = [
+                dict(r)
+                for r in sconn.execute(
+                    """
+                    SELECT id, entity, project, content, slot_key, created_at, meta_json
+                    FROM proposals
+                    WHERE kind = 'lesson' AND route_tier = 'T1_PROVISIONAL'
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            ]
+
+        lines = [
+            f"<!-- Auto-compiled by millerled-memory at {now_str}. Read-only view; do not hand-edit. -->",
+            "# LESSONS — 程序性避坑与排障手册",
+            "",
+            f"- 生效避坑条目：**{len(rows)}** 条（另含待晋升 T1 避坑 **{len(prov_rows)}** 条）",
+            "",
+        ]
+        grouped: dict[str, list[tuple[bool, dict]]] = {}
+        for r in rows:
+            grouped.setdefault((r.get("project") or "全局/跨项目").strip() or "全局/跨项目", []).append((False, r))
+        for p in prov_rows:
+            grouped.setdefault((p.get("project") or "全局/跨项目").strip() or "全局/跨项目", []).append((True, p))
+
+        if not grouped:
+            lines.append("- （暂无避坑记忆，遇到已验证的踩坑修复后可用 record_lesson 记录）")
+            return "\n".join(lines) + "\n"
+
+        for proj in sorted(grouped.keys()):
+            lines.append(f"## {proj}")
+            for is_prov, item in grouped[proj]:
+                tag = "[provisional] " if is_prov else ""
+                meta = parse_lesson_meta(item.get("meta_json"))
+                if meta:
+                    sigs = ", ".join(meta.get("error_signatures") or [])
+                    sig_str = f" _(指纹: `{sigs}`)_" if sigs else ""
+                    lines.append(f"- {tag}**触发**：{meta.get('trigger', '')}{sig_str}")
+                    if meta.get("root_cause"):
+                        lines.append(f"  - **根因**：{meta['root_cause']}")
+                    steps = meta.get("fix_steps") or []
+                    if steps:
+                        lines.append(f"  - **修复**：" + "; ".join(f"{i}) {s}" for i, s in enumerate(steps, start=1)))
+                    if meta.get("avoid"):
+                        lines.append(f"  - **避坑**：{meta['avoid']}")
+                else:
+                    lines.append(f"- {tag}{_one_line(item['content'], 160)}")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
     def compile_all(self) -> dict[str, Path]:
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         with self.store.connect_main_ro() as mconn:
@@ -392,6 +458,7 @@ class ViewCompiler:
 
         resident_md = self.compile_resident()
         archive_index_md = self.compile_archive_index()
+        lessons_md = self.compile_lessons()
         outputs = {
             "SOUL.md": soul_md,
             "USER.md": user_md,
@@ -399,6 +466,7 @@ class ViewCompiler:
             "REVIEW_QUEUE.md": review_md,
             "RESIDENT.md": resident_md,
             "ARCHIVE_INDEX.md": archive_index_md,
+            "LESSONS.md": lessons_md,
         }
 
         written: dict[str, Path] = {}

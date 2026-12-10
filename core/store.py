@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS records (
     evidence_start INTEGER DEFAULT -1,
     evidence_end INTEGER DEFAULT -1,
     observed_at TEXT DEFAULT '',
-    slot_key TEXT DEFAULT ''
+    slot_key TEXT DEFAULT '',
+    meta_json TEXT DEFAULT ''
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
     id UNINDEXED, tokens, tokenize='porter unicode61'
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at TEXT NOT NULL,
     expires_at TEXT,
     project TEXT DEFAULT '',
-    slot_key TEXT DEFAULT ''
+    slot_key TEXT DEFAULT '',
+    meta_json TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_hash ON proposals(content_hash);
 CREATE INDEX IF NOT EXISTS idx_proposals_tier ON proposals(route_tier);
@@ -126,11 +128,13 @@ _EXTRA_RECORD_COLS = {
     "evidence_end": "INTEGER DEFAULT -1",
     "observed_at": "TEXT DEFAULT ''",
     "slot_key": "TEXT DEFAULT ''",
+    "meta_json": "TEXT DEFAULT ''",
 }
 
 _EXTRA_PROPOSAL_COLS = {
     "project": "TEXT DEFAULT ''",
     "slot_key": "TEXT DEFAULT ''",
+    "meta_json": "TEXT DEFAULT ''",
 }
 
 

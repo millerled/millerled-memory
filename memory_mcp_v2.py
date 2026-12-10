@@ -25,7 +25,7 @@ SafeWrite = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempoten
 
 VALID_KINDS = Literal[
     "rule", "constraint", "handoff", "decision",
-    "workflow", "preference", "event", "relation", "status",
+    "workflow", "preference", "event", "relation", "status", "lesson",
 ]
 
 SERVER_INSTRUCTIONS = (
@@ -65,7 +65,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             handoffs = max(handoffs_stg, handoffs_legacy)
         return {
             "status": "ok",
-            "version": "2.3.0",
+            "version": "2.4.0",
             "legacy_hermes_enabled": cfg.legacy_hermes_enabled,
             "vector_enabled": cfg.vector_enabled,
             "vector_available": retriever.embedder.available,
@@ -87,8 +87,9 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
         session_id: str = "default",
         top_k: int = 8,
         include_warm: bool = False,
+        kinds: list[VALID_KINDS] | None = None,
     ) -> dict[str, Any]:
-        """从只读主库与 T1 即时暂存区联合检索个人记忆（FTS5 + 可选本地向量 RRF），并自动记录 recalled 信号。"""
+        """从只读主库与 T1 即时暂存区联合检索个人记忆（FTS5 + 可选本地向量 RRF；遇报错查询自动优先提权 lesson 避坑记忆），并自动记录 recalled 信号。"""
         capped_k = max(1, min(int(top_k), 20))
         items = retriever.recall(
             query,
@@ -97,6 +98,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             session_id=session_id,
             top_k=capped_k,
             include_warm=include_warm,
+            kinds=list(kinds) if kinds else None,
         )
         handoff = retriever.get_handoff(project) if project else None
         return {
@@ -119,6 +121,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
                     "status": it["status"],
                     "tier": it["tier"],
                     "score": it["score"],
+                    **({"lesson": it["lesson"]} if it.get("lesson") else {}),
                 }
                 for it in items
             ],
@@ -150,6 +153,46 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             project=project,
             slot_key=slot_key,
         )
+
+    @server.tool(annotations=SafeWrite, structured_output=True)
+    def record_lesson(
+        trigger: Annotated[str, Field(min_length=2, max_length=800)],
+        root_cause: Annotated[str, Field(min_length=2, max_length=1200)],
+        fix_steps: list[str],
+        avoid: str = "",
+        error_signatures: list[str] | None = None,
+        project: str = "",
+        entity: str = "",
+        scope: str = "",
+        slot_key: str = "",
+        evidence_quote: str = "",
+        source_agent: str = "unknown-agent",
+        session_id: str = "default",
+        confidence: float = 0.88,
+    ) -> dict[str, Any]:
+        """记录一条结构化程序性避坑记忆（kind=lesson：触发条件 + 根因 + 修复步骤 + 错误指纹），高置信即刻生效并在同类报错时优先召回。"""
+        res = write_gate.propose_lesson(
+            trigger=trigger,
+            root_cause=root_cause,
+            fix_steps=fix_steps,
+            avoid=avoid,
+            error_signatures=error_signatures,
+            scope=scope,
+            project=project,
+            entity=entity,
+            slot_key=slot_key,
+            evidence_quote=evidence_quote,
+            source_agent=source_agent,
+            session_id=session_id,
+            confidence=max(0.0, min(1.0, float(confidence))),
+            explicit_user_intent=True,
+        )
+        if res.get("accepted"):
+            try:
+                compiler.compile_all()
+            except Exception:
+                pass
+        return res
 
     @server.tool(annotations=SafeWrite, structured_output=True)
     def ack_memory(
@@ -247,8 +290,8 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
         return retriever.search_sources(text, project=project, search_mode=search_mode, limit=max(1, min(int(limit), 30)))
 
     @server.tool(annotations=ReadOnly, structured_output=True)
-    def profile(sections: list[Literal["SOUL", "USER", "MEMORY", "RESIDENT", "ARCHIVE_INDEX"]] | None = None) -> dict[str, Any]:
-        """返回编译好的跨 Agent 通用记忆视图（SOUL.md / USER.md / MEMORY.md / RESIDENT.md / ARCHIVE_INDEX.md）。"""
+    def profile(sections: list[Literal["SOUL", "USER", "MEMORY", "RESIDENT", "ARCHIVE_INDEX", "LESSONS"]] | None = None) -> dict[str, Any]:
+        """返回编译好的跨 Agent 通用记忆视图（SOUL.md / USER.md / MEMORY.md / RESIDENT.md / ARCHIVE_INDEX.md / LESSONS.md）。"""
         wanted = sections or ["SOUL", "USER", "MEMORY"]
         export_dir = cfg.export_dir
         if not all((export_dir / f"{s}.md").exists() for s in wanted):
