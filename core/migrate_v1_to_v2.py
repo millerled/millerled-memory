@@ -73,7 +73,7 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         pinned = 1 if (not is_sup and r["kind"] in ("rule", "constraint")) else 0
 
         toks = tokenize_bilingual(" ".join([proj, title, stmt, " ".join(ent_labels)]))
-        if tombstones.match(kind=kind, entity=entity, content=content, tokens=tokens, record_id=rec_id):
+        if tombstones.match(kind=r["kind"], entity=first_ent, content=stmt, tokens=toks, record_id=r["id"]):
             skipped_tombstones += 1
             continue
         v2_records.append(
@@ -121,6 +121,7 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
     views = ViewCompiler(store).compile_all()
     return {
         "migrated_records": len(v2_records),
+        "skipped_tombstones": skipped_tombstones,
         "active_fts_rows": len(v2_fts),
         "entities": len(entities),
         "aliases": len(aliases),

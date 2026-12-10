@@ -103,7 +103,7 @@ class WriteGate:
                     pid, chash, kind, entity, content.strip(), toks,
                     evidence_quote.strip(), source_agent, session_id, confidence,
                     route_tier, json.dumps([source_agent]), now.isoformat(), expires,
-                    project.strip(), slot_key.strip(),
+                    project.strip(), slot_key.strip().lower(),
                 ),
             )
             return {"accepted": True, "id": pid, "route_tier": route_tier, "merged": False}

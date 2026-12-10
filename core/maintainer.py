@@ -111,6 +111,11 @@ class Maintainer:
         if (pinned or kind in self.exempt_kinds) and status == "active":
             return 1.0, "hot", False
 
+        if record.get("tier") == "cold" and status == "active" and not pinned and (
+            str(record.get("slot_key") or "").startswith("archive.") or u["confirmed_used"] == 0
+        ):
+            return round(min(0.12, float(record.get("freshness_score") or 0.12)), 4), "cold", False
+
         u_net = max(0.0, 0.2 * u["recalled"] + 1.0 * u["confirmed_used"] - 2.0 * u["negative_signal"])
         h_base = float(self.half_life.get(kind, 90.0))
         h_eff = h_base * min(self.rehearsal_cap, 1.0 + 0.35 * math.log1p(u_net))

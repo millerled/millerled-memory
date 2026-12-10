@@ -408,3 +408,212 @@ def test_deepsearch_query_rewrite_timeout_graceful_fallback(tmp_path: Path) -> N
     hits = ret.recall("Redis Cluster", agent_id="codex", session_id="s2")
     assert len(hits) == 1 and "Redis Cluster" in hits[0]["content"]
     assert ret.last_rewritten_queries == []
+
+
+def test_migrate_v1_to_v2_skips_tombstoned_records(tmp_path: Path) -> None:
+    import sqlite3
+    from core.migrate_v1_to_v2 import migrate_v1_to_v2
+    from core.tombstone import TombstoneLedger
+
+    legacy_db = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(legacy_db) as src:
+        src.executescript(
+            """
+            CREATE TABLE entities (id TEXT PRIMARY KEY, label TEXT, type TEXT);
+            CREATE TABLE aliases (from_id TEXT PRIMARY KEY, to_id TEXT, confirmation_source TEXT);
+            CREATE TABLE sources (id TEXT PRIMARY KEY, path TEXT);
+            CREATE TABLE handoffs (project TEXT PRIMARY KEY, content TEXT, updated_at TEXT);
+            CREATE TABLE records (
+                id TEXT PRIMARY KEY, source_id TEXT, kind TEXT, title TEXT, payload TEXT,
+                status TEXT, occurred_at TEXT, observed_at TEXT, recorded_at TEXT, project TEXT
+            );
+            """
+        )
+        src.execute("INSERT INTO entities VALUES ('e1', 'hermes', 'tool')")
+        src.execute("INSERT INTO sources VALUES ('src1', 'notes.md')")
+        src.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "rec_blocked", "src1", "workflow", "旧同步",
+                json.dumps({"statement": "每天通过 Hermes 宿主同步个人记忆摘要", "entities": ["e1"], "evidence": [{"quote": "Hermes 同步", "start": 0, "end": 9}]}),
+                "active", "2026-12-01", "2026-12-01", "2026-12-01T00:00:00+00:00", "proj-a",
+            ),
+        )
+        src.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "rec_keep", "src1", "decision", "独立内核",
+                json.dumps({"statement": "主记忆内核完全脱离 Hermes 独立运行", "entities": [], "evidence": [{"quote": "脱离 Hermes", "start": 0, "end": 9}]}),
+                "active", "2026-12-02", "2026-12-02", "2026-12-02T00:00:00+00:00", "proj-a",
+            ),
+        )
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  data_dir: '{(tmp_path / 'v2_data').as_posix()}'\n  export_dir: '{(tmp_path / 'v2_views').as_posix()}'\nretrieval:\n  vector:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    cfg = MemoryConfig.load(cfg_file)
+    store = MemoryStore(cfg)
+    TombstoneLedger(store).add_pattern(
+        kind="workflow",
+        entity="hermes",
+        content="每天通过 Hermes 宿主同步个人记忆摘要",
+        reason="已弃用",
+    )
+
+    res = migrate_v1_to_v2(legacy_db, cfg, compute_vectors=False)
+    assert res["migrated_records"] == 1
+    assert res["skipped_tombstones"] == 1
+    assert res["active_fts_rows"] == 1
+
+    with store.connect_main_ro() as mconn:
+        ids = [r["id"] for r in mconn.execute("SELECT id FROM records").fetchall()]
+        fts_ids = [r["id"] for r in mconn.execute("SELECT id FROM records_fts").fetchall()]
+        assert ids == ["rec_keep"]
+        assert fts_ids == ["rec_keep"]
+
+
+def test_resident_view_auto_evicts_dormant_and_stale_items(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    store = _make_store(tmp_path)
+    now = datetime.now(timezone.utc)
+    recent_iso = (now - timedelta(days=2)).isoformat()
+    old_iso = (now - timedelta(days=45)).isoformat()
+
+    with store.connect_staging() as sconn:
+        sconn.execute(
+            "INSERT INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
+            ("ActiveProj", "正在调试网关热重载与缓存策略", recent_iso),
+        )
+        sconn.execute(
+            "INSERT INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
+            ("DormantProj", "半年前的旧原型验证", old_iso),
+        )
+
+    with store.connect_main_rw() as mconn:
+        mconn.execute(
+            """
+            INSERT INTO records (id, kind, entity, content, tokens, status, pinned, valid_from, created_at, freshness_score, tier, project, observed_at)
+            VALUES ('r_hot', 'preference', 'editor', '默认使用 UTF-8 编码和 4 空格缩进', '默认 使用 utf 编码 空格 缩进', 'active', 0, ?, ?, 0.92, 'hot', 'ActiveProj', ?)
+            """,
+            (recent_iso, recent_iso, recent_iso[:10]),
+        )
+        mconn.execute(
+            """
+            INSERT INTO records (id, kind, entity, content, tokens, status, pinned, valid_from, created_at, freshness_score, tier, project, observed_at)
+            VALUES ('r_stale', 'preference', 'old_tool', '已不再活跃的低保鲜偏好设置', '不再 活跃 低保鲜 偏好 设置', 'active', 0, ?, ?, 0.42, 'hot', 'DormantProj', ?)
+            """,
+            (old_iso, old_iso, old_iso[:10]),
+        )
+
+    resident = ViewCompiler(store).compile_resident()
+    assert len(resident) <= 2800
+    assert "ActiveProj" in resident
+    assert "DormantProj" not in resident
+    assert "另有 1 个休眠项目" in resident
+    assert "UTF-8 编码" in resident
+    assert "已不再活跃的低保鲜偏好设置" not in resident
+
+
+def test_memory_hook_v2_filters_noise_and_dedups_antigravity(tmp_path: Path) -> None:
+    from memory_hook_v2 import run_hook
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  data_dir: '{(tmp_path / 'data').as_posix()}'\n  export_dir: '{(tmp_path / 'views').as_posix()}'\nretrieval:\n  vector:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    gate, maint = WriteGate(store), Maintainer(store)
+    for bg_ent, bg_txt in (
+        ("drink", "平时习惯喝深烘美式咖啡不加糖"),
+        ("editor", "前端代码统一使用 Prettier 自动格式化"),
+        ("sport", "周末上午固定进行十公里有氧慢跑"),
+        ("os", "主力开发机运行 Windows 11 专业版"),
+    ):
+        gate.propose(kind="decision", entity=bg_ent, content=bg_txt, source_agent="claude-code", session_id="s0")
+    gate.propose(
+        kind="decision",
+        entity="gateway",
+        content="网关服务统一运行在端口 3425 并启用本地缓存",
+        source_agent="claude-code",
+        session_id="s1",
+        project="GatewayProj",
+    )
+    assert maint.run().promoted_count == 5
+    ViewCompiler(store).compile_all()
+
+    # 1) 噪声词 & 斜杠命令不注入
+    for noise in ("继续", "好的", "/compact", "ok"):
+        txt, _ = run_hook(
+            cfg_path=cfg_file,
+            client="claude",
+            event_kind="user_prompt",
+            payload={"hook_event_name": "UserPromptSubmit", "prompt": noise},
+        )
+        assert txt == ""
+
+    # 2) Antigravity PreInvocation 高置信命中注入，同一 conversationId + prompt 第二次去重跳过
+    agy_payload = {
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-123",
+        "lastUserInput": "帮我查一下网关服务端口 3425 的本地缓存配置",
+    }
+    first_txt, _ = run_hook(cfg_path=cfg_file, client="antigravity", event_kind="pre_invocation", payload=agy_payload)
+    assert "3425" in first_txt
+    second_txt, _ = run_hook(cfg_path=cfg_file, client="antigravity", event_kind="pre_invocation", payload=agy_payload)
+    assert second_txt == ""
+
+    # 3) Codex 首轮带 session_id 注入 RESIDENT.md + 动态召回，同 session_id 第二轮仅动态召回
+    c1, _ = run_hook(
+        cfg_path=cfg_file,
+        client="codex",
+        event_kind="user_prompt",
+        payload={"session_id": "codex-s1", "prompt": "网关服务端口 3425 是怎么配的"},
+    )
+    assert "[millerled 常驻记忆卡]" in c1 and "3425" in c1
+    c2, _ = run_hook(
+        cfg_path=cfg_file,
+        client="codex",
+        event_kind="user_prompt",
+        payload={"session_id": "codex-s1", "prompt": "网关服务端口 3425 缓存怎么清"},
+    )
+    assert "[millerled 常驻记忆卡]" not in c2 and "3425" in c2
+
+
+def test_archive_index_view_and_slot_key_normalization(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    gate, maint = WriteGate(store), Maintainer(store)
+
+    res = gate.propose(
+        kind="rule",
+        entity="safety",
+        content="禁止在未备份前直接删除主数据库",
+        source_agent="claude-code",
+        session_id="s1",
+        slot_key=" Core.DB_Safety ",
+    )
+    assert res["accepted"] is True
+    gate.propose(
+        kind="relation",
+        entity="张三",
+        content="张三是本项目核心协作工程师",
+        source_agent="claude-code",
+        session_id="s1",
+        confidence=0.95,
+        slot_key="People.Zhang_San",
+    )
+    assert maint.run().promoted_count == 2
+
+    with store.connect_main_ro() as mconn:
+        slots = {r["kind"]: r["slot_key"] for r in mconn.execute("SELECT kind, slot_key FROM records").fetchall()}
+        assert slots["rule"] == "core.db_safety"
+        assert slots["relation"] == "people.zhang_san"
+
+    written = ViewCompiler(store).compile_all()
+    assert "ARCHIVE_INDEX.md" in written
+    idx_txt = written["ARCHIVE_INDEX.md"].read_text(encoding="utf-8")
+    assert "`00-CORE`" in idx_txt and "`04-PEOPLE`" in idx_txt
+    assert "core.db_safety" in idx_txt
