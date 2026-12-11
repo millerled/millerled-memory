@@ -67,7 +67,7 @@ def distill_turn(turn: SessionTurn) -> list[dict]:
                     "kind": kind,
                     "content": seg,
                     "evidence_quote": seg[:180],
-                    "entity": turn.project if len(turn.project) <= 40 and not turn.project.startswith(("C--", "c--", "D--", "d--")) else "",
+                    "entity": turn.project if len(turn.project) <= 40 and not re.match(r"^[a-zA-Z]--", turn.project) else "",
                     "explicit_user_intent": explicit,
                     "confidence": conf,
                 })

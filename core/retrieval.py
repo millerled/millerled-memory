@@ -88,7 +88,7 @@ class Retriever:
         rows = conn.execute(
             """
             SELECT id, kind, entity, project, title, content,
-                   evidence_quote, source_path, observed_at,
+                   evidence_quote, source_path, observed_at, last_confirmed_at,
                    status, freshness_score, tier, meta_json, embedding
             FROM records
             WHERE tier IN ('hot', 'warm') AND valid_to IS NULL AND embedding IS NOT NULL
@@ -125,7 +125,7 @@ class Retriever:
         rows = conn.execute(
             f"""
             SELECT id, kind, entity, project, title, content, evidence_quote,
-                   source_path, observed_at, status, freshness_score, tier, meta_json
+                   source_path, observed_at, last_confirmed_at, status, freshness_score, tier, meta_json
             FROM records
             WHERE entity IN ({ep}) AND tier IN ({tp}) AND valid_to IS NULL AND status = 'active'
             ORDER BY freshness_score DESC
@@ -231,7 +231,7 @@ class Retriever:
             # 1) 第 1 路：FTS5 BM25 词法召回
             sql = f"""
                 SELECT r.id, r.kind, r.entity, r.project, r.title, r.content, r.tokens,
-                       r.evidence_quote, r.source_path, r.observed_at,
+                       r.evidence_quote, r.source_path, r.observed_at, r.last_confirmed_at,
                        r.status, r.freshness_score, r.tier, r.meta_json, bm25(records_fts) AS bm25_rank
                 FROM records_fts f
                 JOIN records r ON r.id = f.id

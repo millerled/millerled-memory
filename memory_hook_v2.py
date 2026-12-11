@@ -145,8 +145,9 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
             continue
 
         if max_age_days > 0 and not is_exempt:
-            obs_dt = _parse_iso_safe(it.get("observed_at"))
-            if obs_dt is not None and obs_dt < cutoff_age:
+            cand_dts = [d for d in (_parse_iso_safe(it.get("observed_at")), _parse_iso_safe(it.get("last_confirmed_at"))) if d is not None]
+            ref_dt = max(cand_dts) if cand_dts else None
+            if ref_dt is not None and ref_dt < cutoff_age:
                 continue
 
         if not is_lesson and not it.get("provisional") and len(q_toks) >= 4:

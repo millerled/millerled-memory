@@ -856,3 +856,73 @@ def test_maintainer_anchors_on_observed_at_and_hook_blocks_stale_unconfirmed(tmp
     assert "开源项目拆解代码" not in hook_out
     deep_hits = Retriever(store).recall("开源项目拆解代码与论文阅读工作流", agent_id="codex", session_id="s-deep")
     assert any(h["id"] == "r_old_dec" for h in deep_hits)
+
+
+def test_hook_allows_recently_confirmed_old_record_and_adapter_strips_any_drive_prefix(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from adapters.base import SessionTurn, distill_turn
+    from memory_hook_v2 import run_hook
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        (
+            f"storage:\n"
+            f"  data_dir: '{(tmp_path / 'data').as_posix()}'\n"
+            f"  export_dir: '{(tmp_path / 'views').as_posix()}'\n"
+            f"retrieval:\n"
+            f"  vector:\n"
+            f"    enabled: false\n"
+            f"hook:\n"
+            f"  min_score: 0.65\n"
+            f"  max_age_days: 45\n"
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    gate, maint = WriteGate(store), Maintainer(store)
+    for bg_ent, bg_txt in (
+        ("drink", "平时习惯喝深烘美式咖啡不加糖"),
+        ("editor", "前端代码统一使用 Prettier 自动格式化"),
+        ("sport", "周末上午固定进行十公里有氧慢跑"),
+        ("os", "主力开发机运行 Windows 11 专业版"),
+    ):
+        gate.propose(kind="decision", entity=bg_ent, content=bg_txt, source_agent="claude-code", session_id="s0")
+    gate.propose(
+        kind="workflow",
+        entity="deploy",
+        project="ReleaseOps",
+        content="ReleaseOps 发版前必须先跑 smoke_check 脚本验证健康检查接口",
+        source_agent="claude-code",
+        session_id="s1",
+    )
+    assert maint.run().promoted_count == 5
+
+    now = datetime.now(timezone.utc)
+    old_obs = (now - timedelta(days=90)).strftime("%Y-%m-%d")
+    recent_conf = (now - timedelta(days=1)).isoformat()
+    with store.connect_main_rw() as mconn:
+        mconn.execute(
+            "UPDATE records SET observed_at = ?, last_confirmed_at = ?, freshness_score = 0.95 WHERE project = 'ReleaseOps'",
+            (old_obs, recent_conf),
+        )
+
+    # 虽 observed_at 已 90 天，但昨天刚 confirmed_used，Hook 应放行推送
+    out, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"prompt": "ReleaseOps 发版前 smoke_check 脚本怎么跑"},
+    )
+    assert "smoke_check" in out
+
+    # 任意 Windows 盘符编码目录名（如 E--、F--）均不污染 entity
+    props = distill_turn(
+        SessionTurn(
+            source_agent="claude-code",
+            session_id="s-drive",
+            role="user",
+            text="以后统一使用 uv 来管理 Python 虚拟环境依赖。",
+            project="E--workspace-demo",
+        )
+    )
+    assert props and props[0]["entity"] == ""
