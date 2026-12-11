@@ -18,7 +18,7 @@ from core.config import MemoryConfig
 from core.embeddings import LocalEmbedder
 from core.lessons import is_error_like_query
 from core.query_rewriter import QueryRewriter
-from core.retrieval import Retriever
+from core.retrieval import Retriever, question_anchor, tokenize_bilingual
 from core.store import MemoryStore
 from core.write_gate import has_credential
 
@@ -96,11 +96,15 @@ def _load_merged_handoffs(store: MemoryStore) -> list[dict]:
 def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> str:
     now = datetime.now(timezone.utc)
     cutoff_45d = now - timedelta(days=45)
+    max_age_days = max(0, int(store.cfg.hook_max_age_days))
+    cutoff_age = now - timedelta(days=max_age_days)
     prompt_low = prompt.lower()
     cwd_name = Path(cwd).name.strip().lower() if cwd else ""
     min_score = float(store.cfg.hook_min_score)
     min_freshness = float(store.cfg.hook_min_freshness)
     err_intent = is_error_like_query(prompt)
+    q_toks = set(tokenize_bilingual(question_anchor(prompt), drop_en_stopwords=True).split())
+    ascii_terms = [w for w in re.findall(r"[a-z0-9_]+", prompt_low) if len(w) >= 3]
 
     handoff_blocks: list[str] = []
     for h in _load_merged_handoffs(store):
@@ -131,11 +135,28 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
     for it in raw_hits:
         score = float(it.get("score", 0.0))
         fresh = float(it.get("freshness_score", 0.0))
-        is_lesson = it.get("kind") == "lesson"
+        kind = it.get("kind") or ""
+        is_lesson = kind == "lesson"
+        is_exempt = kind in ("rule", "constraint", "lesson") or bool(it.get("provisional"))
         sig_hits = int(it.get("signature_hits") or 0)
         eff_min = (min_score * 0.85) if (is_lesson and (err_intent or sig_hits > 0)) else min_score
-        if it.get("provisional") or (score >= eff_min and fresh >= min_freshness):
-            filtered_hits.append(it)
+
+        if not it.get("provisional") and (score < eff_min or fresh < min_freshness):
+            continue
+
+        if max_age_days > 0 and not is_exempt:
+            obs_dt = _parse_iso_safe(it.get("observed_at"))
+            if obs_dt is not None and obs_dt < cutoff_age:
+                continue
+
+        if not is_lesson and not it.get("provisional") and len(q_toks) >= 4:
+            hay_low = f"{it.get('project', '')} {it.get('title', '')} {it.get('content', '')}".lower()
+            if not any(w in hay_low for w in ascii_terms):
+                doc_toks = set(tokenize_bilingual(hay_low).split())
+                if (len(q_toks & doc_toks) / len(q_toks)) < 0.30:
+                    continue
+
+        filtered_hits.append(it)
 
     mem_blocks: list[str] = []
     for it in filtered_hits[:3]:

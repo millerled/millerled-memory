@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from core.store import MemoryStore
 from .base import CursorTracker, SessionTurn, ingest_turns
+
+_SKIP_PATH_PARTS = ("worktree", "cc-swarm", "appdata-local-temp", "subagent")
 
 
 def _extract_text(content) -> str:
@@ -14,13 +17,15 @@ def _extract_text(content) -> str:
         parts = []
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
-                parts.append(str(item.get("text", "")))
+                t = str(item.get("text", "")).strip()
+                if t and not t.startswith(("<", "[millerled")):
+                    parts.append(t)
         return "\n".join(parts)
     return ""
 
 
-def collect_claude_code(store: MemoryStore, *, root: Path | None = None) -> dict:
-    """增量扫描 Claude Code 本地会话日志（默认 ~/.claude/projects/**/*.jsonl）。"""
+def collect_claude_code(store: MemoryStore, *, root: Path | None = None, max_age_days: int | None = 14) -> dict:
+    """增量扫描 Claude Code 本地会话日志（默认 ~/.claude/projects/**/*.jsonl，跳过子代理/worktree 与陈旧历史日志）。"""
     base = (root or (Path.home() / ".claude" / "projects")).expanduser()
     if not base.exists():
         return {"source": "claude-code", "files_scanned": 0, "turns_seen": 0, "accepted": 0}
@@ -28,8 +33,17 @@ def collect_claude_code(store: MemoryStore, *, root: Path | None = None) -> dict
     cursors = CursorTracker(store)
     turns: list[SessionTurn] = []
     files_scanned = 0
+    cutoff_ts = (time.time() - max_age_days * 86400) if max_age_days is not None else None
 
     for fp in sorted(base.rglob("*.jsonl")):
+        rel_low = str(fp.relative_to(base)).lower()
+        if any(s in rel_low for s in _SKIP_PATH_PARTS):
+            continue
+        try:
+            if cutoff_ts is not None and fp.stat().st_mtime < cutoff_ts:
+                continue
+        except OSError:
+            continue
         start_line = cursors.get_offset(fp)
         last_line = start_line
         project = fp.parent.name
@@ -46,6 +60,8 @@ def collect_claude_code(store: MemoryStore, *, root: Path | None = None) -> dict
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if obj.get("isSidechain"):
                         continue
                     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
                     role = str(msg.get("role") or obj.get("type") or "").lower()

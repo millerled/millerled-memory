@@ -122,8 +122,10 @@ class Maintainer:
         h_eff = h_base * min(self.rehearsal_cap, 1.0 + 0.35 * math.log1p(u_net))
 
         created_dt = _parse_iso(record["created_at"], now)
-        confirmed_dt = _parse_iso(u["last_confirmed_at"] or record["last_confirmed_at"], created_dt)
-        anchor_dt = max(created_dt, confirmed_dt)
+        observed_dt = _parse_iso(record.get("observed_at"), created_dt)
+        base_dt = min(created_dt, observed_dt)
+        confirmed_dt = _parse_iso(u["last_confirmed_at"] or record.get("last_confirmed_at"), base_dt)
+        anchor_dt = max(base_dt, confirmed_dt)
         delta_days = max(0.0, (now - anchor_dt).total_seconds() / 86400.0)
 
         m_status = STATUS_MULT.get(status, 0.5)

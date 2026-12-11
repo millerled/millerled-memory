@@ -38,27 +38,36 @@ class SessionTurn:
 
 
 def distill_turn(turn: SessionTurn) -> list[dict]:
-    """零 LLM 确定性规则蒸馏：从用户发言中抽取高确定性候选记忆，自动跳过代码块与纯提问。"""
+    """零 LLM 确定性规则蒸馏：从用户发言中抽取高确定性候选记忆，自动跳过代码块、注入上下文与纯提问。"""
     if turn.role.lower() != "user":
         return []
-    cleaned = _CODE_BLOCK.sub(" ", turn.text).strip()
+    raw_txt = (turn.text or "").strip()
+    if not raw_txt or len(raw_txt) > 1500:
+        return []
+    if raw_txt.startswith(("{", "[", "<", "[millerled", "以下为个人记忆")):
+        return []
+    cleaned = _CODE_BLOCK.sub(" ", raw_txt).strip()
     if not cleaned or len(cleaned) < 8:
         return []
 
     proposals: list[dict] = []
     for raw_seg in re.split(r"[。\n；;]+", cleaned):
         seg = raw_seg.strip()
-        if len(seg) < 8 or len(seg) > 260:
+        if len(seg) < 8 or len(seg) > 160:
             continue
         if seg.endswith(("?", "？")):
             continue
+        if any(bad in seg for bad in ('":', '\\n', 'shared_context', 'worktree', 'cc-swarm', 'TASK.md', 'smoke.py')):
+            continue
         for kind, pat, explicit, conf in _MARKERS:
             if pat.search(seg):
+                if kind in ("constraint", "rule") and len(seg) > 90:
+                    continue
                 proposals.append({
                     "kind": kind,
                     "content": seg,
                     "evidence_quote": seg[:180],
-                    "entity": turn.project,
+                    "entity": turn.project if len(turn.project) <= 40 and not turn.project.startswith(("C--", "c--", "D--", "d--")) else "",
                     "explicit_user_intent": explicit,
                     "confidence": conf,
                 })

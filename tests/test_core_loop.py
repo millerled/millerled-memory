@@ -781,3 +781,78 @@ def test_lesson_procedural_memory_error_boost_view_and_hook(tmp_path: Path) -> N
         payload={"prompt": "又遇到 OperationalError: database is locked 报错了"},
     )
     assert "[避坑]" in hook_out and "busy_timeout=5000" in hook_out
+
+
+def test_maintainer_anchors_on_observed_at_and_hook_blocks_stale_unconfirmed(tmp_path: Path) -> None:
+    from datetime import timedelta
+    from memory_hook_v2 import run_hook
+    from core.retrieval import tokenize_bilingual
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        (
+            f"storage:\n"
+            f"  data_dir: '{(tmp_path / 'data').as_posix()}'\n"
+            f"  export_dir: '{(tmp_path / 'views').as_posix()}'\n"
+            f"retrieval:\n"
+            f"  vector:\n"
+            f"    enabled: false\n"
+            f"hook:\n"
+            f"  min_score: 0.70\n"
+            f"  max_age_days: 45\n"
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    now = datetime.now(timezone.utc)
+    recent_iso = (now - timedelta(days=2)).isoformat()
+    old_obs_iso = (now - timedelta(days=90)).isoformat()
+
+    # 1) observed_at 距今 90 天但 re-harvest created_at 仅 2 天：Maintainer 必须按 observed_at 计算真实衰减
+    with store.connect_main_rw() as mconn:
+        tok_old = tokenize_bilingual("旧版反代接口路由规则 gemini3.8flash")
+        mconn.execute(
+            """
+            INSERT INTO records (id, kind, entity, content, tokens, status, pinned, valid_from, created_at, observed_at, last_confirmed_at, freshness_score, tier, project)
+            VALUES ('r_old_status', 'status', 'proxy', '旧版反代接口路由规则 gemini3.8flash 已暂停', ?, 'active', 0, ?, ?, ?, ?, 1.0, 'hot', 'CPA')
+            """,
+            (tok_old, recent_iso, recent_iso, old_obs_iso[:10], old_obs_iso[:10]),
+        )
+        mconn.execute("INSERT INTO records_fts (id, tokens) VALUES ('r_old_status', ?)", (tok_old,))
+
+        tok_dec = tokenize_bilingual("开源项目拆解代码与论文阅读工作流")
+        mconn.execute(
+            """
+            INSERT INTO records (id, kind, entity, content, tokens, status, pinned, valid_from, created_at, observed_at, last_confirmed_at, freshness_score, tier, project)
+            VALUES ('r_old_dec', 'workflow', 'coding', '开源项目拆解代码与论文阅读工作流经验总结', ?, 'active', 0, ?, ?, ?, ?, 1.0, 'hot', 'Coding')
+            """,
+            (tok_dec, recent_iso, recent_iso, old_obs_iso[:10], old_obs_iso[:10]),
+        )
+        mconn.execute("INSERT INTO records_fts (id, tokens) VALUES ('r_old_dec', ?)", (tok_dec,))
+
+        for bg_i in range(4):
+            bt = tokenize_bilingual(f"无关背景记录 {bg_i} 周末跑步与咖啡习惯")
+            mconn.execute(
+                """
+                INSERT INTO records (id, kind, entity, content, tokens, status, pinned, valid_from, created_at, observed_at, freshness_score, tier)
+                VALUES (?, 'preference', 'bg', ?, ?, 'active', 0, ?, ?, ?, 1.0, 'hot')
+                """,
+                (f"r_bg_{bg_i}", f"无关背景记录 {bg_i} 周末跑步与咖啡习惯", bt, recent_iso, recent_iso, recent_iso[:10]),
+            )
+            mconn.execute("INSERT INTO records_fts (id, tokens) VALUES (?, ?)", (f"r_bg_{bg_i}", bt))
+
+    Maintainer(store).run(force=True)
+    with store.connect_main_ro() as mconn:
+        r_st = mconn.execute("SELECT tier, freshness_score FROM records WHERE id = 'r_old_status'").fetchone()
+        assert r_st["tier"] == "cold" and r_st["freshness_score"] < 0.15
+
+    # 2) 超 45 天未确认的 r_old_dec：Hook 静默不推送误导，但主动深查 Retriever.recall() 仍可检索
+    hook_out, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"prompt": "帮我看看开源项目拆解代码与论文阅读工作流"},
+    )
+    assert "开源项目拆解代码" not in hook_out
+    deep_hits = Retriever(store).recall("开源项目拆解代码与论文阅读工作流", agent_id="codex", session_id="s-deep")
+    assert any(h["id"] == "r_old_dec" for h in deep_hits)

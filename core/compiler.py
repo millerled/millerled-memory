@@ -76,8 +76,10 @@ class ViewCompiler:
         max_rules = int(res_cfg.get("max_rules", 8))
         max_hot_prefs = int(res_cfg.get("max_hot_prefs", 8))
         min_hot_freshness = float(res_cfg.get("min_hot_freshness", 0.55))
+        max_pref_age_days = int(res_cfg.get("max_pref_age_days", 90))
         max_chars = int(res_cfg.get("max_chars", 2800))
         cutoff = now - timedelta(days=active_project_days)
+        cutoff_pref = now - timedelta(days=max_pref_age_days)
         cutoff_iso = cutoff.isoformat()
 
         usage_30d: dict[str, dict] = {}
@@ -123,7 +125,7 @@ class ViewCompiler:
                 dict(r)
                 for r in mconn.execute(
                     """
-                    SELECT id, kind, entity, content, freshness_score, observed_at, created_at
+                    SELECT id, kind, entity, content, freshness_score, observed_at, last_confirmed_at, created_at
                     FROM records
                     WHERE valid_to IS NULL AND status = 'active' AND tier = 'hot'
                       AND freshness_score >= ?
@@ -200,16 +202,26 @@ class ViewCompiler:
         dormant_total = dormant_count + extra_dormant
         shown_projects = active_projects[:max_projects]
 
-        hot_candidates.sort(
+        fresh_hot: list[dict] = []
+        for r in hot_candidates:
+            u_info = usage_30d.get(r["id"], {})
+            if u_info.get("used_cnt", 0) >= 1:
+                fresh_hot.append(r)
+                continue
+            ref_dt = _parse_iso_safe(r.get("last_confirmed_at")) or _parse_iso_safe(r.get("observed_at")) or _parse_iso_safe(r.get("created_at"))
+            if ref_dt is None or ref_dt >= cutoff_pref:
+                fresh_hot.append(r)
+
+        fresh_hot.sort(
             key=lambda r: (
-                (usage_30d.get(r["id"], {}).get("used_cnt", 0) * 3)
-                + usage_30d.get(r["id"], {}).get("rec_cnt", 0),
+                usage_30d.get(r["id"], {}).get("used_cnt", 0),
+                str((r.get("observed_at") or r.get("created_at") or "")[:10]),
+                usage_30d.get(r["id"], {}).get("rec_cnt", 0),
                 float(r["freshness_score"]),
-                str(r["created_at"] or ""),
             ),
             reverse=True,
         )
-        shown_hot = hot_candidates[:max_hot_prefs]
+        shown_hot = fresh_hot[:max_hot_prefs]
 
         lines: list[str] = [
             f"<!-- Auto-compiled by millerled-memory at {now_str}. Read-only view; do not hand-edit. -->",

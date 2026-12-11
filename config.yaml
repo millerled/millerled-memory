@@ -46,8 +46,9 @@ guardrails:
   max_demote_ratio_per_run: 0.15  # 单晚沉底占比熔断阈值
 
 hook:
-  min_score: 0.65                 # Hook 动态召回最低分（纯中文 FTS5 友好）
+  min_score: 0.82                 # Hook 动态召回最低分（避免纯中文 FTS5 弱匹配误触发）
   min_freshness: 0.40             # Hook 动态召回最低新鲜度
+  max_age_days: 45                # Hook 仅主动推送近期或近期采纳过的记忆（深查走 MCP recall）
   antigravity_inject_resident: true # Antigravity 首轮自动注入一次 RESIDENT.md
 
 legacy_hermes:
