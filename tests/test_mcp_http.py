@@ -85,6 +85,7 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
         plain_get = client.get("/mcp")
         assert plain_get.status_code == 200
         assert plain_get.json()["status"] == "ok"
+        assert plain_get.json()["service"] == "miller memory.mcp"
 
         init_resp = client.post(
             "/mcp",
@@ -101,7 +102,7 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
             },
         )
         assert init_resp.status_code == 200
-        assert "result" in init_resp.json()
+        assert init_resp.json()["result"]["serverInfo"]["name"] == "miller memory.mcp"
 
         list_resp = client.post(
             "/mcp",

@@ -52,11 +52,13 @@ def create_server_v2(
     *,
     tool_mode: Literal["full", "public-gated", "read-only"] = "full",
     default_agent: str = "unknown-agent",
+    server_name: str = "miller memory.mcp",
 ) -> MCPServer:
-    """Create the v2 personal-memory MCPServer with optional tool_mode gating and default agent attribution."""
+    """Create the v2 miller memory MCPServer with optional tool_mode gating and default agent attribution."""
     if tool_mode not in TOOL_MODES:
         raise ValueError(f"Unsupported tool_mode={tool_mode!r}; expected one of {TOOL_MODES}")
     agent_default = (default_agent or "unknown-agent").strip() or "unknown-agent"
+    srv_name = (server_name or "miller memory.mcp").strip() or "miller memory.mcp"
 
     cfg = MemoryConfig.load(cfg_path)
     store = MemoryStore(cfg)
@@ -74,14 +76,14 @@ def create_server_v2(
     elif tool_mode == "read-only":
         instructions += " 当前运行于公网只读模式（read-only）：仅开放检索与视图读取工具。"
 
-    server = MCPServer("personal-memory", instructions=instructions)
+    server = MCPServer(srv_name, title=srv_name, instructions=instructions)
 
     @server.custom_route("/healthz", methods=["GET", "HEAD"])
     async def healthz(_request: Request) -> Response:
         return JSONResponse(
             {
                 "status": "ok",
-                "service": "personal-memory",
+                "service": srv_name,
                 "version": "2.4.2",
                 "tool_mode": tool_mode,
                 "default_agent": agent_default,
@@ -104,6 +106,7 @@ def create_server_v2(
             handoffs = max(handoffs_stg, handoffs_legacy)
         return {
             "status": "ok",
+            "service": srv_name,
             "version": "2.4.2",
             "tool_mode": tool_mode,
             "default_agent": agent_default,
@@ -358,11 +361,13 @@ class _PublicMCPASGIWrapper:
         *,
         http_path: str = "/mcp",
         tool_mode: str = "full",
+        service_name: str = "miller memory.mcp",
         bearer_token: str | None = None,
     ) -> None:
         self.app = app
         self.http_path = http_path
         self.tool_mode = tool_mode
+        self.service_name = service_name
         self.bearer_token = (bearer_token or "").strip() or None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -381,7 +386,7 @@ class _PublicMCPASGIWrapper:
             payload = json.dumps(
                 {
                     "status": "ok",
-                    "service": "personal-memory",
+                    "service": self.service_name,
                     "version": "2.4.2",
                     "tool_mode": self.tool_mode,
                 },
@@ -424,6 +429,7 @@ def build_http_app(
     http_path: str = "/mcp",
     tool_mode: Literal["full", "public-gated", "read-only"] = "public-gated",
     default_agent: str = "unknown-agent",
+    server_name: str = "miller memory.mcp",
     stateless_http: bool = True,
     json_response: bool = True,
     trust_proxy: bool = False,
@@ -431,10 +437,12 @@ def build_http_app(
     bearer_token: str | None = None,
 ) -> Any:
     """Build the ASGI HTTP app for StreamableHTTP or SSE deployment behind a reverse proxy or localhost."""
+    srv_name = (server_name or "miller memory.mcp").strip() or "miller memory.mcp"
     server = create_server_v2(
         cfg_path,
         tool_mode=tool_mode,
         default_agent=default_agent,
+        server_name=srv_name,
     )
     extra_hosts = [h.strip() for h in (allowed_hosts or []) if h and h.strip()]
     if trust_proxy:
@@ -465,6 +473,7 @@ def build_http_app(
         starlette_app,
         http_path=http_path,
         tool_mode=tool_mode,
+        service_name=srv_name,
         bearer_token=bearer_token,
     )
 
@@ -488,6 +497,7 @@ def main() -> None:
         help="Tool exposure policy: full (default for stdio), public-gated (default for HTTP), or read-only",
     )
     parser.add_argument("--default-agent", default="unknown-agent", help="Default agent_id/source_agent attribution")
+    parser.add_argument("--server-name", default="miller memory.mcp", help="MCP server display name (default: miller memory.mcp)")
     parser.add_argument(
         "--stateful",
         action="store_true",
@@ -527,6 +537,7 @@ def main() -> None:
             args.config,
             tool_mode=resolved_mode,
             default_agent=args.default_agent,
+            server_name=args.server_name,
         ).run(transport="stdio")
         return
 
@@ -540,6 +551,7 @@ def main() -> None:
         http_path=args.path,
         tool_mode=resolved_mode,
         default_agent=args.default_agent,
+        server_name=args.server_name,
         stateless_http=not args.stateful,
         json_response=not args.sse_post,
         trust_proxy=args.trust_proxy,
