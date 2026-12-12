@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hmac
+import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +14,11 @@ from typing import Annotated, Any, Literal
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from core.compiler import ViewCompiler
 from core.config import MemoryConfig
@@ -27,6 +33,7 @@ VALID_KINDS = Literal[
     "rule", "constraint", "handoff", "decision",
     "workflow", "preference", "event", "relation", "status", "lesson",
 ]
+TOOL_MODES = ("full", "public-gated", "read-only")
 
 SERVER_INSTRUCTIONS = (
     "personal-memory (v2) 是彻底解耦 Hermes、跨 Agent 共享的个人证据化记忆内核。"
@@ -40,14 +47,46 @@ SERVER_INSTRUCTIONS = (
 )
 
 
-def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
+def create_server_v2(
+    cfg_path: str | Path | None = None,
+    *,
+    tool_mode: Literal["full", "public-gated", "read-only"] = "full",
+    default_agent: str = "unknown-agent",
+) -> MCPServer:
+    """Create the v2 personal-memory MCPServer with optional tool_mode gating and default agent attribution."""
+    if tool_mode not in TOOL_MODES:
+        raise ValueError(f"Unsupported tool_mode={tool_mode!r}; expected one of {TOOL_MODES}")
+    agent_default = (default_agent or "unknown-agent").strip() or "unknown-agent"
+
     cfg = MemoryConfig.load(cfg_path)
     store = MemoryStore(cfg)
     retriever = Retriever(store)
     write_gate = WriteGate(store)
     compiler = ViewCompiler(store)
 
-    server = MCPServer("personal-memory", instructions=SERVER_INSTRUCTIONS)
+    instructions = SERVER_INSTRUCTIONS
+    if tool_mode == "public-gated":
+        instructions += (
+            f" 当前运行于公网受控双向模式（public-gated，默认接入端={agent_default}）："
+            "允许检索记忆并经 propose_memory / record_lesson / ack_memory 写入受控暂存区；"
+            "save_handoff 在公网入口禁用。"
+        )
+    elif tool_mode == "read-only":
+        instructions += " 当前运行于公网只读模式（read-only）：仅开放检索与视图读取工具。"
+
+    server = MCPServer("personal-memory", instructions=instructions)
+
+    @server.custom_route("/healthz", methods=["GET", "HEAD"])
+    async def healthz(_request: Request) -> Response:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": "personal-memory",
+                "version": "2.4.2",
+                "tool_mode": tool_mode,
+                "default_agent": agent_default,
+            }
+        )
 
     @server.tool(annotations=ReadOnly, structured_output=True)
     def health() -> dict[str, Any]:
@@ -65,7 +104,9 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             handoffs = max(handoffs_stg, handoffs_legacy)
         return {
             "status": "ok",
-            "version": "2.4.0",
+            "version": "2.4.2",
+            "tool_mode": tool_mode,
+            "default_agent": agent_default,
             "legacy_hermes_enabled": cfg.legacy_hermes_enabled,
             "vector_enabled": cfg.vector_enabled,
             "vector_available": retriever.embedder.available,
@@ -83,7 +124,7 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
     def recall(
         query: Annotated[str, Field(min_length=1, max_length=2000)],
         project: str | None = None,
-        agent_id: str = "unknown-agent",
+        agent_id: str = agent_default,
         session_id: str = "default",
         top_k: int = 8,
         include_warm: bool = False,
@@ -127,148 +168,150 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
             ],
         }
 
-    @server.tool(annotations=SafeWrite, structured_output=True)
-    def propose_memory(
-        kind: VALID_KINDS,
-        content: Annotated[str, Field(min_length=1, max_length=4000)],
-        source_agent: str = "unknown-agent",
-        session_id: str = "default",
-        entity: str = "",
-        evidence_quote: str = "",
-        explicit_user_intent: bool = False,
-        confidence: float = 0.75,
-        project: str = "",
-        slot_key: str = "",
-    ) -> dict[str, Any]:
-        """向受控暂存区（staging.sqlite）提交记忆提案，绝不直接改写主库。content 须清晰交代来龙去脉（结论+原因+边界），情绪类须提炼为“触发点+诉求/偏好”；slot_key 建议使用 core./profile./proj./life./people./archive. 前缀。"""
-        return write_gate.propose(
-            kind=kind,
-            content=content,
-            source_agent=source_agent,
-            session_id=session_id,
-            entity=entity,
-            evidence_quote=evidence_quote,
-            explicit_user_intent=explicit_user_intent,
-            confidence=max(0.0, min(1.0, float(confidence))),
-            project=project,
-            slot_key=slot_key,
-        )
+    if tool_mode in ("full", "public-gated"):
+        @server.tool(annotations=SafeWrite, structured_output=True)
+        def propose_memory(
+            kind: VALID_KINDS,
+            content: Annotated[str, Field(min_length=1, max_length=4000)],
+            source_agent: str = agent_default,
+            session_id: str = "default",
+            entity: str = "",
+            evidence_quote: str = "",
+            explicit_user_intent: bool = False,
+            confidence: float = 0.75,
+            project: str = "",
+            slot_key: str = "",
+        ) -> dict[str, Any]:
+            """向受控暂存区（staging.sqlite）提交记忆提案，绝不直接改写主库。content 须清晰交代来龙去脉（结论+原因+边界），情绪类须提炼为“触发点+诉求/偏好”；slot_key 建议使用 core./profile./proj./life./people./archive. 前缀。"""
+            return write_gate.propose(
+                kind=kind,
+                content=content,
+                source_agent=source_agent,
+                session_id=session_id,
+                entity=entity,
+                evidence_quote=evidence_quote,
+                explicit_user_intent=explicit_user_intent,
+                confidence=max(0.0, min(1.0, float(confidence))),
+                project=project,
+                slot_key=slot_key,
+            )
 
-    @server.tool(annotations=SafeWrite, structured_output=True)
-    def record_lesson(
-        trigger: Annotated[str, Field(min_length=2, max_length=800)],
-        root_cause: Annotated[str, Field(min_length=2, max_length=1200)],
-        fix_steps: list[str],
-        avoid: str = "",
-        error_signatures: list[str] | None = None,
-        project: str = "",
-        entity: str = "",
-        scope: str = "",
-        slot_key: str = "",
-        evidence_quote: str = "",
-        source_agent: str = "unknown-agent",
-        session_id: str = "default",
-        confidence: float = 0.88,
-    ) -> dict[str, Any]:
-        """记录一条结构化程序性避坑记忆（kind=lesson：触发条件 + 根因 + 修复步骤 + 错误指纹），高置信即刻生效并在同类报错时优先召回。"""
-        res = write_gate.propose_lesson(
-            trigger=trigger,
-            root_cause=root_cause,
-            fix_steps=fix_steps,
-            avoid=avoid,
-            error_signatures=error_signatures,
-            scope=scope,
-            project=project,
-            entity=entity,
-            slot_key=slot_key,
-            evidence_quote=evidence_quote,
-            source_agent=source_agent,
-            session_id=session_id,
-            confidence=max(0.0, min(1.0, float(confidence))),
-            explicit_user_intent=True,
+        @server.tool(annotations=SafeWrite, structured_output=True)
+        def record_lesson(
+            trigger: Annotated[str, Field(min_length=2, max_length=800)],
+            root_cause: Annotated[str, Field(min_length=2, max_length=1200)],
+            fix_steps: list[str],
+            avoid: str = "",
+            error_signatures: list[str] | None = None,
+            project: str = "",
+            entity: str = "",
+            scope: str = "",
+            slot_key: str = "",
+            evidence_quote: str = "",
+            source_agent: str = agent_default,
+            session_id: str = "default",
+            confidence: float = 0.88,
+        ) -> dict[str, Any]:
+            """记录一条结构化程序性避坑记忆（kind=lesson：触发条件 + 根因 + 修复步骤 + 错误指纹），高置信即刻生效并在同类报错时优先召回。"""
+            res = write_gate.propose_lesson(
+                trigger=trigger,
+                root_cause=root_cause,
+                fix_steps=fix_steps,
+                avoid=avoid,
+                error_signatures=error_signatures,
+                scope=scope,
+                project=project,
+                entity=entity,
+                slot_key=slot_key,
+                evidence_quote=evidence_quote,
+                source_agent=source_agent,
+                session_id=session_id,
+                confidence=max(0.0, min(1.0, float(confidence))),
+                explicit_user_intent=True,
+            )
+            if res.get("accepted"):
+                try:
+                    compiler.compile_all()
+                except Exception:
+                    pass
+            return res
+
+        @server.tool(annotations=SafeWrite, structured_output=True)
+        def ack_memory(
+            record_ids: list[str],
+            outcome: Literal["used", "wrong"],
+            agent_id: str = agent_default,
+            session_id: str = "default",
+        ) -> dict[str, Any]:
+            """上报记忆采纳（used -> +1.0 刷新保鲜）或纠错（wrong -> -2.0）信号至独立 usage.sqlite（按会话去重）。"""
+            signal = "confirmed_used" if outcome == "used" else "negative_signal"
+            now = datetime.now(timezone.utc).isoformat()
+            cleaned_ids = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
+            recorded = 0
+            if cleaned_ids:
+                with store.connect_usage() as uconn:
+                    for rid in cleaned_ids:
+                        cur = uconn.execute(
+                            """
+                            INSERT OR IGNORE INTO usage_events
+                            (ts, session_id, agent_id, record_id, signal, rank, score)
+                            VALUES (?, ?, ?, ?, ?, 0, 0.0)
+                            """,
+                            (now, session_id, agent_id, rid, signal),
+                        )
+                        recorded += cur.rowcount
+            return {
+                "ok": True,
+                "signal": signal,
+                "newly_recorded": recorded,
+                "deduplicated": len(cleaned_ids) - recorded,
+            }
+
+    if tool_mode == "full":
+        @server.tool(
+            annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False),
+            structured_output=True,
         )
-        if res.get("accepted"):
+        def save_handoff(
+            project: Annotated[str, Field(min_length=1, max_length=200)],
+            content: Annotated[str, Field(min_length=1, max_length=10000)],
+            expected_updated_at: str | None = None,
+        ) -> dict[str, Any]:
+            """按用户明确要求保存或更新项目交接并保留历史版本。"""
+            proj = project.strip()
+            if has_credential(content):
+                return {"ok": False, "reason": "blocked_credential"}
+            now = datetime.now(timezone.utc).isoformat()
+            with store.connect_staging() as conn:
+                cur = conn.execute("SELECT content, updated_at, version FROM handoffs WHERE project = ?", (proj,)).fetchone()
+                if expected_updated_at == "absent" and cur is not None:
+                    return {"ok": False, "reason": "conflict_exists", "current_updated_at": cur["updated_at"]}
+                if expected_updated_at not in (None, "absent") and cur is not None and cur["updated_at"] != expected_updated_at:
+                    return {"ok": False, "reason": "conflict_stale", "current_updated_at": cur["updated_at"]}
+                if cur is not None:
+                    conn.execute(
+                        "INSERT INTO handoff_history (project, content, saved_at) VALUES (?, ?, ?)",
+                        (proj, cur["content"], cur["updated_at"]),
+                    )
+                    new_ver = int(cur["version"]) + 1
+                else:
+                    new_ver = 1
+                conn.execute(
+                    """
+                    INSERT INTO handoffs (project, content, updated_at, version)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(project) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at,
+                        version = excluded.version
+                    """,
+                    (proj, content.strip(), now, new_ver),
+                )
             try:
                 compiler.compile_all()
             except Exception:
                 pass
-        return res
-
-    @server.tool(annotations=SafeWrite, structured_output=True)
-    def ack_memory(
-        record_ids: list[str],
-        outcome: Literal["used", "wrong"],
-        agent_id: str = "unknown-agent",
-        session_id: str = "default",
-    ) -> dict[str, Any]:
-        """上报记忆采纳（used -> +1.0 刷新保鲜）或纠错（wrong -> -2.0）信号至独立 usage.sqlite（按会话去重）。"""
-        signal = "confirmed_used" if outcome == "used" else "negative_signal"
-        now = datetime.now(timezone.utc).isoformat()
-        cleaned_ids = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
-        recorded = 0
-        if cleaned_ids:
-            with store.connect_usage() as uconn:
-                for rid in cleaned_ids:
-                    cur = uconn.execute(
-                        """
-                        INSERT OR IGNORE INTO usage_events
-                        (ts, session_id, agent_id, record_id, signal, rank, score)
-                        VALUES (?, ?, ?, ?, ?, 0, 0.0)
-                        """,
-                        (now, session_id, agent_id, rid, signal),
-                    )
-                    recorded += cur.rowcount
-        return {
-            "ok": True,
-            "signal": signal,
-            "newly_recorded": recorded,
-            "deduplicated": len(cleaned_ids) - recorded,
-        }
-
-    @server.tool(
-        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False),
-        structured_output=True,
-    )
-    def save_handoff(
-        project: Annotated[str, Field(min_length=1, max_length=200)],
-        content: Annotated[str, Field(min_length=1, max_length=10000)],
-        expected_updated_at: str | None = None,
-    ) -> dict[str, Any]:
-        """按用户明确要求保存或更新项目交接并保留历史版本。"""
-        proj = project.strip()
-        if has_credential(content):
-            return {"ok": False, "reason": "blocked_credential"}
-        now = datetime.now(timezone.utc).isoformat()
-        with store.connect_staging() as conn:
-            cur = conn.execute("SELECT content, updated_at, version FROM handoffs WHERE project = ?", (proj,)).fetchone()
-            if expected_updated_at == "absent" and cur is not None:
-                return {"ok": False, "reason": "conflict_exists", "current_updated_at": cur["updated_at"]}
-            if expected_updated_at not in (None, "absent") and cur is not None and cur["updated_at"] != expected_updated_at:
-                return {"ok": False, "reason": "conflict_stale", "current_updated_at": cur["updated_at"]}
-            if cur is not None:
-                conn.execute(
-                    "INSERT INTO handoff_history (project, content, saved_at) VALUES (?, ?, ?)",
-                    (proj, cur["content"], cur["updated_at"]),
-                )
-                new_ver = int(cur["version"]) + 1
-            else:
-                new_ver = 1
-            conn.execute(
-                """
-                INSERT INTO handoffs (project, content, updated_at, version)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(project) DO UPDATE SET
-                    content = excluded.content,
-                    updated_at = excluded.updated_at,
-                    version = excluded.version
-                """,
-                (proj, content.strip(), now, new_ver),
-            )
-        try:
-            compiler.compile_all()
-        except Exception:
-            pass
-        return {"ok": True, "project": proj, "version": new_ver, "updated_at": now}
+            return {"ok": True, "project": proj, "version": new_ver, "updated_at": now}
 
     @server.tool(annotations=ReadOnly, structured_output=True)
     def person_graph(
@@ -306,11 +349,204 @@ def create_server_v2(cfg_path: str | Path | None = None) -> MCPServer:
     return server
 
 
+class _PublicMCPASGIWrapper:
+    """ASGI wrapper adding HEAD/plain-GET MCP readiness compatibility and optional Bearer auth."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        http_path: str = "/mcp",
+        tool_mode: str = "full",
+        bearer_token: str | None = None,
+    ) -> None:
+        self.app = app
+        self.http_path = http_path
+        self.tool_mode = tool_mode
+        self.bearer_token = (bearer_token or "").strip() or None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = str(scope.get("method", "GET")).upper()
+        raw_headers = dict(scope.get("headers") or ())
+        accept = raw_headers.get(b"accept", b"").decode("latin-1").lower()
+
+        if path == self.http_path and (
+            method == "HEAD" or (method == "GET" and "text/event-stream" not in accept)
+        ):
+            payload = json.dumps(
+                {
+                    "status": "ok",
+                    "service": "personal-memory",
+                    "version": "2.4.2",
+                    "tool_mode": self.tool_mode,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            resp = Response(
+                content=b"" if method == "HEAD" else payload,
+                status_code=200,
+                media_type="application/json",
+                headers={"content-length": str(len(payload))},
+            )
+            await resp(scope, receive, send)
+            return
+
+        if self.bearer_token and path != "/healthz":
+            auth_val = raw_headers.get(b"authorization", b"").decode("latin-1").strip()
+            parts = auth_val.split(" ", 1)
+            authorized = (
+                len(parts) == 2
+                and parts[0].lower() == "bearer"
+                and hmac.compare_digest(parts[1].strip(), self.bearer_token)
+            )
+            if not authorized:
+                resp = JSONResponse(
+                    {"error": "unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+def build_http_app(
+    cfg_path: str | Path | None = None,
+    *,
+    transport: Literal["streamable-http", "sse"] = "streamable-http",
+    host: str = "127.0.0.1",
+    http_path: str = "/mcp",
+    tool_mode: Literal["full", "public-gated", "read-only"] = "public-gated",
+    default_agent: str = "unknown-agent",
+    stateless_http: bool = True,
+    json_response: bool = True,
+    trust_proxy: bool = False,
+    allowed_hosts: list[str] | None = None,
+    bearer_token: str | None = None,
+) -> Any:
+    """Build the ASGI HTTP app for StreamableHTTP or SSE deployment behind a reverse proxy or localhost."""
+    server = create_server_v2(
+        cfg_path,
+        tool_mode=tool_mode,
+        default_agent=default_agent,
+    )
+    extra_hosts = [h.strip() for h in (allowed_hosts or []) if h and h.strip()]
+    if trust_proxy:
+        security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    else:
+        security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", *extra_hosts],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+
+    if transport == "sse":
+        starlette_app = server.sse_app(
+            sse_path=http_path,
+            transport_security=security,
+            host=host,
+        )
+    else:
+        starlette_app = server.streamable_http_app(
+            streamable_http_path=http_path,
+            json_response=json_response,
+            stateless_http=stateless_http,
+            transport_security=security,
+            host=host,
+        )
+
+    return _PublicMCPASGIWrapper(
+        starlette_app,
+        http_path=http_path,
+        tool_mode=tool_mode,
+        bearer_token=bearer_token,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=None, help="Path to config.yaml")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "sse"),
+        default="stdio",
+        help="MCP transport protocol (default: stdio)",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for HTTP/SSE transports")
+    parser.add_argument("--port", type=int, default=38133, help="Bind port for HTTP/SSE transports")
+    parser.add_argument("--path", default="/mcp", help="HTTP endpoint path (default: /mcp)")
+    parser.add_argument(
+        "--tool-mode",
+        choices=TOOL_MODES,
+        default=None,
+        help="Tool exposure policy: full (default for stdio), public-gated (default for HTTP), or read-only",
+    )
+    parser.add_argument("--default-agent", default="unknown-agent", help="Default agent_id/source_agent attribution")
+    parser.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Require stateful Mcp-Session-Id for StreamableHTTP (default is stateless for web connectors)",
+    )
+    parser.add_argument(
+        "--sse-post",
+        action="store_true",
+        help="Stream POST responses as text/event-stream instead of application/json",
+    )
+    parser.add_argument(
+        "--trust-proxy",
+        action="store_true",
+        help="Disable Host/Origin DNS-rebinding rejection when running behind a trusted reverse proxy",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Additional allowed Host header pattern (e.g. example.com:*)",
+    )
+    parser.add_argument(
+        "--bearer-token",
+        default=None,
+        help="Optional static Bearer token required on MCP endpoint (or set MILLERLED_MCP_BEARER_TOKEN)",
+    )
     args = parser.parse_args()
-    create_server_v2(args.config).run(transport="stdio")
+
+    resolved_mode: Literal["full", "public-gated", "read-only"] = (
+        args.tool_mode
+        if args.tool_mode is not None
+        else ("full" if args.transport == "stdio" else "public-gated")
+    )
+
+    if args.transport == "stdio":
+        create_server_v2(
+            args.config,
+            tool_mode=resolved_mode,
+            default_agent=args.default_agent,
+        ).run(transport="stdio")
+        return
+
+    import uvicorn
+
+    token = args.bearer_token or os.environ.get("MILLERLED_MCP_BEARER_TOKEN") or None
+    app = build_http_app(
+        args.config,
+        transport=args.transport,
+        host=args.host,
+        http_path=args.path,
+        tool_mode=resolved_mode,
+        default_agent=args.default_agent,
+        stateless_http=not args.stateful,
+        json_response=not args.sse_post,
+        trust_proxy=args.trust_proxy,
+        allowed_hosts=args.allowed_host,
+        bearer_token=token,
+    )
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":
