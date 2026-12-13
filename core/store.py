@@ -117,6 +117,24 @@ CREATE TABLE IF NOT EXISTS usage_events (
     UNIQUE(session_id, record_id, signal)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_record ON usage_events(record_id, ts);
+CREATE TABLE IF NOT EXISTS judge_evaluations (
+    trace_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    reason TEXT DEFAULT '',
+    score_at_inject REAL NOT NULL DEFAULT 0.0,
+    kind TEXT DEFAULT '',
+    client TEXT DEFAULT 'hook',
+    judged_at TEXT NOT NULL,
+    PRIMARY KEY(trace_id, record_id)
+);
+CREATE TABLE IF NOT EXISTS hook_suppress (
+    record_id TEXT PRIMARY KEY,
+    noise_count INTEGER NOT NULL DEFAULT 0,
+    reason TEXT DEFAULT '',
+    suppressed_at TEXT NOT NULL
+);
 """
 
 _EXTRA_RECORD_COLS = {

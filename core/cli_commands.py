@@ -172,6 +172,38 @@ def _cmd_tombstones(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_judge(args: argparse.Namespace) -> int:
+    from .judge import MemoryJudge
+    cfg = MemoryConfig.load(args.config)
+    with _sync_exclusive_lock(cfg):
+        store = MemoryStore(cfg)
+        judge = MemoryJudge(store)
+        out: dict = {}
+        if not args.report_only:
+            out["evaluation"] = judge.evaluate_pending(limit=args.limit, dry_run=args.dry_run)
+        rep = judge.build_report()
+        out["report"] = rep
+        if not args.dry_run and (args.write_report or not args.report_only):
+            cfg.export_dir.mkdir(parents=True, exist_ok=True)
+            rp = cfg.export_dir / "JUDGE_REPORT.md"
+            rp.write_text(judge.render_report_markdown(rep), encoding="utf-8")
+            out["report_path"] = str(rp)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        ev = out.get("evaluation")
+        if ev:
+            print(
+                f"[millerled-memory judge] traces={ev.get('evaluated_traces', 0)} "
+                f"items={ev.get('evaluated_items', 0)} verdicts={ev.get('verdicts', {})} "
+                f"suppressed={len(ev.get('newly_suppressed', []))}"
+            )
+        print(
+            f"[millerled-memory judge-report] total={rep['total_evaluated']} "
+            f"helpful={rep['helpful_rate']:.1%} noise={rep['noise_rate']:.1%} "
+            f"misleading={rep['misleading_rate']:.1%} rec_min_score={rep.get('recommended_min_score')}"
+        )
+    return 0
 
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
@@ -236,6 +268,15 @@ def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
     p_ing.add_argument("--config", default=None)
     p_ing.add_argument("--json", action="store_true")
     p_ing.set_defaults(func=_cmd_ingest)
+
+    p_jdg = subparsers.add_parser("judge", help="使用云端大模型异步自评 Hook 注入质量并生成阈值校准报告")
+    p_jdg.add_argument("--limit", type=int, default=30, help="单次最多评审的 trace 条数")
+    p_jdg.add_argument("--dry-run", action="store_true", help="仅试评不写库")
+    p_jdg.add_argument("--report-only", action="store_true", help="不调模型，仅基于历史评审生成校准报告")
+    p_jdg.add_argument("--write-report", action="store_true", help="将校准报告写入 views/JUDGE_REPORT.md")
+    p_jdg.add_argument("--config", default=None)
+    p_jdg.add_argument("--json", action="store_true")
+    p_jdg.set_defaults(func=_cmd_judge)
 
 
 def main(argv: list[str] | None = None) -> int:

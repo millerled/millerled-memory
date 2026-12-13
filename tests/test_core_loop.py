@@ -926,3 +926,116 @@ def test_hook_allows_recently_confirmed_old_record_and_adapter_strips_any_drive_
         )
     )
     assert props and props[0]["entity"] == ""
+
+
+def test_cloud_judge_self_scoring_suppress_and_threshold_calibration(tmp_path: Path) -> None:
+    from core.judge import MemoryJudge, get_suppressed_hook_ids, record_injection_trace
+    from memory_hook_v2 import run_hook
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        (
+            f"storage:\n"
+            f"  data_dir: '{(tmp_path / 'data').as_posix()}'\n"
+            f"  export_dir: '{(tmp_path / 'views').as_posix()}'\n"
+            f"retrieval:\n"
+            f"  vector:\n"
+            f"    enabled: false\n"
+            f"hook:\n"
+            f"  min_score: 0.65\n"
+            f"judge:\n"
+            f"  enabled: true\n"
+            f"  noise_suppress_threshold: 3\n"
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(MemoryConfig.load(cfg_file))
+    gate, maint, ret = WriteGate(store), Maintainer(store), Retriever(store)
+    for bg_ent, bg_txt in (
+        ("drink", "平时习惯喝深烘美式咖啡不加糖"),
+        ("editor", "前端代码统一使用 Prettier 自动格式化"),
+        ("sport", "周末上午固定进行十公里有氧慢跑"),
+        ("os", "主力开发机运行 Windows 11 专业版"),
+    ):
+        gate.propose(kind="decision", entity=bg_ent, content=bg_txt, source_agent="claude-code", session_id="s0")
+    gate.propose(
+        kind="decision",
+        entity="gateway",
+        project="GatewayProj",
+        content="GatewayProj 网关服务统一运行在端口 3425 并启用本地缓存",
+        source_agent="claude-code",
+        session_id="s1",
+    )
+    assert maint.run().promoted_count == 5
+
+    # 1) Hook 注入后自动记录轻量 hook_traces.jsonl（无需 user_followup）
+    out1, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"session_id": "s-judge-1", "prompt": "帮我查一下 GatewayProj 网关服务端口 3425 缓存配置"},
+    )
+    assert "3425" in out1
+    trace_fp = store.cfg.data_dir / "hook_traces.jsonl"
+    assert trace_fp.is_file() and "3425" in trace_fp.read_text(encoding="utf-8")
+
+    # 取到主库里 gateway 与 drink 的真实 record_id
+    with store.connect_main_ro() as mconn:
+        gw_id = mconn.execute("SELECT id FROM records WHERE entity = 'gateway'").fetchone()["id"]
+        drink_id = mconn.execute("SELECT id FROM records WHERE entity = 'drink'").fetchone()["id"]
+
+    # 额外模拟 3 条把 drink 误注进写代码对话的 trace（分数落在 0.72~0.76）
+    for i in range(3):
+        record_injection_trace(
+            store,
+            client="claude",
+            session_id=f"s-noise-{i}",
+            prompt=f"帮我排查第 {i} 个 Docker 网络超时问题",
+            cwd="GatewayProj",
+            items=[{"id": drink_id, "kind": "decision", "project": "", "score": 0.74, "freshness_score": 0.9, "content": "平时习惯喝深烘美式咖啡不加糖"}],
+        )
+    # 再模拟 2 条高分 HELPFUL trace（分数 >= 0.85），便于校准推荐阈值
+    for i in range(2):
+        record_injection_trace(
+            store,
+            client="claude",
+            session_id=f"s-ok-{i}",
+            prompt=f"检查 GatewayProj 第 {i} 个端口 3425 路由",
+            cwd="GatewayProj",
+            items=[{"id": gw_id, "kind": "decision", "project": "GatewayProj", "score": 0.88, "freshness_score": 1.0, "content": "GatewayProj 网关服务统一运行在端口 3425 并启用本地缓存"}],
+        )
+
+    def fake_judge(trace: dict) -> list[dict]:
+        res = []
+        for it in trace["items"]:
+            if it["id"] == gw_id:
+                res.append({"record_id": it["id"], "verdict": "HELPFUL", "confidence": 0.92, "reason": "直接提供端口 3425 配置"})
+            else:
+                res.append({"record_id": it["id"], "verdict": "NOISE", "confidence": 0.95, "reason": "咖啡偏好与排查网络无关"})
+        return res
+
+    judge = MemoryJudge(store, judge_fn=fake_judge)
+    ev = judge.evaluate_pending(limit=20)
+    assert ev["ok"] is True
+    assert ev["verdicts"].get("HELPFUL", 0) >= 3
+    assert ev["verdicts"].get("NOISE", 0) == 3
+    assert drink_id in ev["newly_suppressed"]
+    assert drink_id in get_suppressed_hook_ids(store)
+
+    # 2) drink 被自动移出 Hook 主动注入，但 MCP 主动 recall() 依然能查到！
+    hook_drink, _ = run_hook(
+        cfg_path=cfg_file,
+        client="claude",
+        event_kind="user_prompt",
+        payload={"session_id": "s-after", "prompt": "我平时习惯喝什么美式咖啡加不加糖"},
+    )
+    assert "美式咖啡" not in hook_drink
+    mcp_hits = ret.recall("美式咖啡不加糖", agent_id="claude-code", session_id="s-mcp")
+    assert any(h["id"] == drink_id for h in mcp_hits)
+
+    # 3) 校准报告能正确统计并给出推荐阈值
+    rep = judge.build_report()
+    assert rep["suppressed_count"] == 1
+    assert rep["recommended_min_score"] == 0.75
+    md = judge.render_report_markdown(rep)
+    assert "JUDGE REPORT" in md and drink_id in md

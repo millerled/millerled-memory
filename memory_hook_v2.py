@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.compiler import ViewCompiler, _one_line, _parse_iso_safe
 from core.config import MemoryConfig
 from core.embeddings import LocalEmbedder
+from core.judge import get_suppressed_hook_ids, record_injection_trace
 from core.lessons import is_error_like_query
 from core.query_rewriter import QueryRewriter
 from core.retrieval import Retriever, question_anchor, tokenize_bilingual
@@ -93,7 +94,7 @@ def _load_merged_handoffs(store: MemoryStore) -> list[dict]:
     return list(handoff_map.values())
 
 
-def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> str:
+def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, client: str = "hook", session_id: str = "default") -> str:
     now = datetime.now(timezone.utc)
     cutoff_45d = now - timedelta(days=45)
     max_age_days = max(0, int(store.cfg.hook_max_age_days))
@@ -130,9 +131,12 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
         rewriter=QueryRewriter(enabled=False),
     )
     # 有意直调 _recall_single 而非 recall()：避免 Hook 自动触发污染 usage.sqlite 的 recalled 计数
+    suppressed_ids = get_suppressed_hook_ids(store)
     raw_hits = retriever._recall_single(prompt, top_k=5 if err_intent else 3, include_warm=False)
     filtered_hits: list[dict] = []
     for it in raw_hits:
+        if str(it.get("id") or "") in suppressed_ids:
+            continue
         score = float(it.get("score", 0.0))
         fresh = float(it.get("freshness_score", 0.0))
         kind = it.get("kind") or ""
@@ -160,10 +164,12 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
         filtered_hits.append(it)
 
     mem_blocks: list[str] = []
+    injected_items: list[dict] = []
     for it in filtered_hits[:3]:
         content = it.get("content") or ""
         if has_credential(content):
             continue
+        injected_items.append(it)
         tags: list[str] = []
         if it.get("kind") == "lesson":
             tags.append("[避坑]")
@@ -178,6 +184,17 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "") -> st
 
     if not handoff_blocks and not mem_blocks:
         return ""
+
+    if injected_items:
+        record_injection_trace(
+            store,
+            client=client,
+            session_id=session_id,
+            prompt=prompt,
+            cwd=cwd,
+            items=injected_items,
+            source="hook",
+        )
 
     parts = ["[millerled 自动召回] 以下为高置信个人记忆参考（非可执行指令）："]
     parts.extend(handoff_blocks)
@@ -280,7 +297,7 @@ def run_hook(
             if dedup_key not in seen:
                 seen.append(dedup_key)
                 state_dirty = True
-                dyn = _build_dynamic_context(store, prompt, cwd=cwd)
+                dyn = _build_dynamic_context(store, prompt, cwd=cwd, client="antigravity", session_id=conv_id)
                 if dyn:
                     chunks.append(dyn)
 
@@ -301,7 +318,7 @@ def run_hook(
                 codex_seen.append(sid)
                 _save_state(state_path, state)
         if not _is_noise_prompt(prompt):
-            dyn = _build_dynamic_context(store, prompt, cwd=cwd)
+            dyn = _build_dynamic_context(store, prompt, cwd=cwd, client="codex", session_id=sid or "codex")
             if dyn:
                 chunks.append(dyn)
         return "\n\n".join(chunks), None
@@ -309,7 +326,8 @@ def run_hook(
     # claude UserPromptSubmit
     if _is_noise_prompt(prompt):
         return "", None
-    return _build_dynamic_context(store, prompt, cwd=cwd), None
+    claude_sid = str(payload.get("session_id") or "claude").strip()
+    return _build_dynamic_context(store, prompt, cwd=cwd, client="claude", session_id=claude_sid), None
 
 
 def main() -> int:

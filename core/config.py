@@ -48,6 +48,14 @@ class MemoryConfig:
     hook_min_freshness: float = 0.40
     hook_max_age_days: int = 45
     hook_antigravity_inject_resident: bool = True
+    judge_enabled: bool = False
+    judge_base_url: str = "https://api.deepseek.com/v1"
+    judge_api_key_env: str = "DEEPSEEK_API_KEY"
+    judge_model: str = "deepseek-chat"
+    judge_timeout_sec: float = 15.0
+    judge_min_conf_helpful: float = 0.80
+    judge_min_conf_misleading: float = 0.85
+    judge_noise_suppress_threshold: int = 3
     legacy_hermes_enabled: bool = False
     raw: dict = field(default_factory=dict)
 
@@ -60,6 +68,7 @@ class MemoryConfig:
         vec = ret.get("vector", {})
         rw = ret.get("rewrite", {})
         hk = data.get("hook", {})
+        jg = data.get("judge", {})
         data_dir = _expand(st.get("data_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/data}"))
         export_dir = _expand(st.get("export_dir", "${MILLERLED_MEMORY_HOME:~/.millerled-memory/views}"))
         vault_raw = str(os.environ.get("MILLERLED_OBSIDIAN_VAULT") or st.get("obsidian_vault", "")).strip()
@@ -89,6 +98,14 @@ class MemoryConfig:
             hook_min_freshness=float(hk.get("min_freshness", 0.40)),
             hook_max_age_days=int(hk.get("max_age_days", 45)),
             hook_antigravity_inject_resident=bool(hk.get("antigravity_inject_resident", True)),
+            judge_enabled=bool(jg.get("enabled", False)),
+            judge_base_url=str(jg.get("base_url", rw.get("base_url", "https://api.deepseek.com/v1"))),
+            judge_api_key_env=str(jg.get("api_key_env", rw.get("api_key_env", "DEEPSEEK_API_KEY"))),
+            judge_model=str(jg.get("model", rw.get("model", "deepseek-chat"))),
+            judge_timeout_sec=float(jg.get("timeout_sec", 15.0)),
+            judge_min_conf_helpful=float(jg.get("min_conf_helpful", 0.80)),
+            judge_min_conf_misleading=float(jg.get("min_conf_misleading", 0.85)),
+            judge_noise_suppress_threshold=int(jg.get("noise_suppress_threshold", 3)),
             legacy_hermes_enabled=bool(data.get("legacy_hermes", {}).get("enabled", False)),
             raw=data,
         )

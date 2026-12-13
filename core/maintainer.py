@@ -90,20 +90,22 @@ class Maintainer:
         for r in rows:
             rec = stats.setdefault(
                 r["record_id"],
-                {"recalled": 0, "confirmed_used": 0, "negative_signal": 0, "last_confirmed_at": None},
+                {"recalled": 0, "confirmed_used": 0, "judge_helpful": 0, "negative_signal": 0, "last_confirmed_at": None},
             )
             sig = r["signal"]
             if sig in rec:
                 rec[sig] = int(r["cnt"])
-            if sig == "confirmed_used":
-                rec["last_confirmed_at"] = r["latest_ts"]
+            if sig in ("confirmed_used", "judge_helpful"):
+                prev_ts = rec["last_confirmed_at"]
+                if not prev_ts or (r["latest_ts"] and r["latest_ts"] > prev_ts):
+                    rec["last_confirmed_at"] = r["latest_ts"]
         return stats
 
     def compute_freshness(self, record: dict, usage: dict | None, now: datetime) -> tuple[float, str, bool]:
         status = record["status"]
         kind = record["kind"]
         pinned = bool(record["pinned"])
-        u = usage or {"recalled": 0, "confirmed_used": 0, "negative_signal": 0, "last_confirmed_at": None}
+        u = usage or {"recalled": 0, "confirmed_used": 0, "judge_helpful": 0, "negative_signal": 0, "last_confirmed_at": None}
 
         neg_flagged = u["negative_signal"] >= 2
         if neg_flagged and status == "active":
@@ -117,7 +119,7 @@ class Maintainer:
         ):
             return round(min(0.12, float(record.get("freshness_score") or 0.12)), 4), "cold", False
 
-        u_net = max(0.0, 0.2 * u["recalled"] + 1.0 * u["confirmed_used"] - 2.0 * u["negative_signal"])
+        u_net = max(0.0, 0.2 * u["recalled"] + 1.0 * u["confirmed_used"] + 0.6 * u.get("judge_helpful", 0) - 2.0 * u["negative_signal"])
         h_base = float(self.half_life.get(kind, 90.0))
         h_eff = h_base * min(self.rehearsal_cap, 1.0 + 0.35 * math.log1p(u_net))
 

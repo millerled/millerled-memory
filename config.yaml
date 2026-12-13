@@ -51,5 +51,15 @@ hook:
   max_age_days: 45                # Hook 仅主动推送近期或近期采纳过的记忆（深查走 MCP recall）
   antigravity_inject_resident: true # Antigravity 首轮自动注入一次 RESIDENT.md
 
+judge:
+  enabled: false                  # 开启后由云端 OpenAI 兼容大模型异步自评 Hook 注入质量
+  base_url: "https://api.deepseek.com/v1"
+  api_key_env: "DEEPSEEK_API_KEY"
+  model: "deepseek-chat"
+  timeout_sec: 15.0
+  min_conf_helpful: 0.80          # >=0.80 判定 HELPFUL 才计入保鲜加权
+  min_conf_misleading: 0.85       # >=0.85 判定 MISLEADING 才计入负反馈
+  noise_suppress_threshold: 3     # 连续/累计 3 次被判 NOISE 自动移出 Hook（仍可 MCP recall）
+
 legacy_hermes:
   enabled: false                  # 原 Hermes 文件原样保留，但默认彻底冻结不加载
