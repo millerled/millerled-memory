@@ -1,5 +1,6 @@
 from __future__ import annotations
 import math
+from threading import Lock
 from array import array
 from typing import Callable, Sequence
 
@@ -52,6 +53,7 @@ class LocalEmbedder:
         self._embed_fn = embed_fn
         self._model = None
         self._init_failed = False
+        self._model_lock = Lock()
 
     @property
     def available(self) -> bool:
@@ -62,6 +64,12 @@ class LocalEmbedder:
         return self._ensure_model() is not None
 
     def _ensure_model(self):
+        if self._model is not None or self._init_failed:
+            return self._model
+        with self._model_lock:
+            return self._load_model()
+
+    def _load_model(self):
         if self._model is not None or self._init_failed:
             return self._model
         try:

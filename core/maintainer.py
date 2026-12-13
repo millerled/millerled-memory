@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 import math
-import sqlite3
 import uuid
-from collections import Counter
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from .files import atomic_write
 from .embeddings import LocalEmbedder, pack_vector
 from .store import MemoryStore
-from .tombstone import TombstoneLedger
+from .tombstone import TombstoneLedger, _jaccard
 
 STATUS_MULT = {
     "active": 1.0,
@@ -56,11 +57,12 @@ def _parse_iso(ts: str | None, fallback: datetime) -> datetime:
         return fallback
 
 
-def _jaccard(tokens_a: str, tokens_b: str) -> float:
-    sa, sb = set(tokens_a.split()), set(tokens_b.split())
-    if not sa or not sb:
-        return 0.0
-    return len(sa & sb) / len(sa | sb)
+def _group(row):
+    return (row["kind"], (row["project"] or "").strip().lower(), (row["entity"] or "").strip().lower())
+
+
+class _PlanChanged(Exception):
+    """A concurrent writer changed the inputs while embeddings were computed."""
 
 
 class Maintainer:
@@ -141,59 +143,53 @@ class Maintainer:
             tier = "cold"
         return score, tier, False
 
-    def run(self, *, dry_run: bool = False, force: bool = False) -> MaintainReceipt:
-        now = datetime.now(timezone.utc)
-        now_iso = now.isoformat()
-        usage_map = self._aggregate_usage()
+    def _backfill(self):
+        backfill = []
+        if self.embedder.available:
+            with closing(self.store.connect_main_ro()) as reader:
+                missing = reader.execute("SELECT id,title,content FROM records WHERE valid_to IS NULL "
+                                         "AND embedding IS NULL AND tier IN ('hot','warm')")
+                while batch := missing.fetchmany(64):
+                    vecs = self.embedder.embed_texts([f"{r['title'] or ''} {r['content']}".strip() for r in batch])
+                    for r, vec in zip(batch, vecs or []):
+                        backfill.append((pack_vector(vec), r["id"], r["title"], r["content"]))
+        return backfill
 
-        with self.store.connect_main_ro() as mconn:
-            active_rows = [dict(r) for r in mconn.execute("SELECT * FROM records WHERE valid_to IS NULL").fetchall()]
-
-        decay_updates: list[tuple[float, str, str | None, str]] = []
-        demoted_count = 0
-        neg_flagged_ids: list[str] = []
-        slot_counts: Counter = Counter(
-            (r["kind"], (r.get("project") or "").strip().lower(), (r.get("entity") or "").strip().lower())
-            for r in active_rows
-        )
-
-        for rec in active_rows:
-            u = usage_map.get(rec["id"])
-            score, new_tier, neg_flag = self.compute_freshness(rec, u, now)
-            if neg_flag:
-                neg_flagged_ids.append(rec["id"])
-            if rec["tier"] != "cold" and new_tier == "cold":
-                demoted_count += 1
-            last_conf = (u or {}).get("last_confirmed_at") or rec["last_confirmed_at"]
-            decay_updates.append((score, new_tier, last_conf, rec["id"]))
-
-        with self.store.connect_staging() as sconn:
-            proposals = [
-                dict(p)
-                for p in sconn.execute(
-                    "SELECT * FROM proposals WHERE route_tier IN ('T1_PROVISIONAL', 'T2_NIGHTLY')"
-                ).fetchall()
-            ]
+    def _plan(self, groups, now_iso, sconn):
+        proposals = [dict(p) for p in sconn.execute(
+            "SELECT * FROM proposals WHERE route_tier IN ('T1_PROVISIONAL', 'T2_NIGHTLY') ORDER BY created_at,id"
+        )]
 
         to_promote: list[tuple[dict, str | None]] = []
         to_park_conflict: list[str] = []
         to_drop_tombstone: list[str] = []
 
+        previous = {}
+        if proposals:
+            with closing(self.store.connect_main_ro()) as conn:
+                for p in proposals:
+                    row = conn.execute("SELECT record_id FROM promotions WHERE proposal_id=?", (p["id"],)).fetchone()
+                    if row:
+                        previous[p["id"]] = row[0]
+        promoted_id_map = []
+        claimed = set()
         for p in proposals:
-            if self.tombstones.match(kind=p['kind'], entity=p.get('entity', ''), content=p['content'], tokens=p.get('tokens')):
+            if p["id"] in previous:
+                promoted_id_map.append((p["id"], previous[p["id"]]))
+                continue
+            if p["expires_at"] and p["expires_at"] <= now_iso:
+                to_park_conflict.append(p["id"])
+                continue
+            if self.tombstones.match(kind=p['kind'], entity=p.get('entity', ''), content=p['content'], tokens=p.get('tokens'), transaction=sconn):
                 to_drop_tombstone.append(p['id'])
                 continue
             conflict_id: str | None = None
-            p_ent = (p.get("entity") or "").strip().lower()
-            p_proj = (p.get("project") or "").strip().lower()
+            group = _group(p)
+            p_ent = group[2]
             p_slot = (p.get("slot_key") or "").strip().lower()
-            group_cnt = slot_counts.get((p["kind"], p_proj, p_ent), 0)
-
-            for rec in active_rows:
-                r_ent = (rec.get("entity") or "").strip().lower()
-                r_proj = (rec.get("project") or "").strip().lower()
-                if rec["kind"] != p["kind"] or r_ent != p_ent or r_proj != p_proj:
-                    continue
+            peers = groups[group]
+            group_cnt = len(peers)
+            for rec in peers:
                 r_slot = (rec.get("slot_key") or "").strip().lower()
                 if p_slot:
                     if r_slot == p_slot:
@@ -207,10 +203,71 @@ class Maintainer:
                     conflict_id = rec["id"]
                     break
 
-            if conflict_id and p["route_tier"] != "T1_PROVISIONAL":
+            key = (group, p_slot or conflict_id)
+            if (conflict_id and p["route_tier"] != "T1_PROVISIONAL") or (key[1] and key in claimed):
                 to_park_conflict.append(p["id"])
             else:
+                claimed.add(key)
                 to_promote.append((p, conflict_id))
+        return to_promote, to_park_conflict, to_drop_tombstone, promoted_id_map
+
+    def _finalize(self, sconn, promoted_id_map, to_drop_tombstone, to_park_conflict):
+        # 将已晋升提案在 usage.sqlite 中的信号迁移到正式 record_id
+        if promoted_id_map:
+            with self.store.connect_usage() as uconn:
+                for old_pid, new_rid in promoted_id_map:
+                    uconn.execute(
+                        "UPDATE OR IGNORE usage_events SET record_id = ? WHERE record_id = ?",
+                        (new_rid, old_pid),
+                    )
+                    uconn.execute("DELETE FROM usage_events WHERE record_id = ?", (old_pid,))
+
+        sconn.executemany("DELETE FROM proposals WHERE id=?",
+                          [(pid,) for pid in to_drop_tombstone] + [(pid,) for pid, _ in promoted_id_map])
+        sconn.executemany("UPDATE proposals SET route_tier='T3_REVIEW' WHERE id=?",
+                          [(pid,) for pid in to_park_conflict])
+
+    def run(self, *, dry_run: bool = False, force: bool = False) -> MaintainReceipt:
+        for _ in range(3):
+            try:
+                with closing(self.store.connect_staging()) as stage:
+                    return self._run_once(stage, dry_run, force)
+            except _PlanChanged:
+                continue
+        raise RuntimeError("Memory changed during maintenance; no stale plan was committed")
+
+    def _run_once(self, stage, dry_run, force):
+        stage_version = stage.execute("PRAGMA data_version").fetchone()[0]
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        usage_map = self._aggregate_usage()
+
+        with closing(self.store.connect_main_ro()) as mconn:
+            mconn.execute("BEGIN")
+            revision = mconn.execute("SELECT rev FROM record_revision WHERE id=1").fetchone()[0]
+            active_rows = [dict(r) for r in mconn.execute("""
+                SELECT id, kind, entity, project, slot_key, tokens, status, pinned, tier,
+                       freshness_score, created_at, observed_at, last_confirmed_at
+                FROM records WHERE valid_to IS NULL ORDER BY rowid
+            """)]
+
+        decay_updates: list[tuple[float, str, str | None, str]] = []
+        demoted_count = 0
+        neg_flagged_ids: list[str] = []
+        groups = defaultdict(list)
+        for rec in active_rows:
+            groups[_group(rec)].append(rec)
+            u = usage_map.get(rec["id"])
+            score, new_tier, neg_flag = self.compute_freshness(rec, u, now)
+            if neg_flag:
+                neg_flagged_ids.append(rec["id"])
+            if rec["tier"] != "cold" and new_tier == "cold":
+                demoted_count += 1
+            last_conf = (u or {}).get("last_confirmed_at") or rec["last_confirmed_at"]
+            if (score, new_tier, last_conf) != (rec["freshness_score"], rec["tier"], rec["last_confirmed_at"]):
+                decay_updates.append((score, new_tier, last_conf, rec["id"]))
+
+        to_promote, to_park_conflict, to_drop_tombstone, promoted_id_map = self._plan(groups, now_iso, stage)
 
         trip_reason = ""
         demote_ratio = demoted_count / max(1, len(active_rows))
@@ -223,23 +280,38 @@ class Maintainer:
         tripped = bool(trip_reason)
         effective_dry_run = dry_run or tripped
         embeddings_computed = 0
-        promoted_id_map: list[tuple[str, str]] = []
 
         if not effective_dry_run:
             promo_vecs: list[bytes | None] = [None] * len(to_promote)
             if to_promote and self.embedder.available:
                 vecs = self.embedder.embed_texts([f"{p['content'][:32]} {p['content']}".strip() for p, _ in to_promote])
-                if vecs:
+                if vecs and len(vecs) == len(to_promote):
                     promo_vecs = [pack_vector(v) for v in vecs]
                     embeddings_computed += len(vecs)
 
-            with self.store.connect_main_rw() as mconn:
+            backfill = self._backfill()
+            # No write locks during inference. Serialize the short commit, then replayable cleanup.
+            stage.execute("BEGIN IMMEDIATE")
+            if stage.execute("PRAGMA data_version").fetchone()[0] != stage_version:
+                raise _PlanChanged
+            commit_time = datetime.now(timezone.utc).isoformat()
+            if any(p["expires_at"] and p["expires_at"] <= commit_time for p, _ in to_promote):
+                raise _PlanChanged
+            with closing(self.store.connect_main_rw()) as mconn, mconn:
+                mconn.execute("BEGIN IMMEDIATE")
+                if mconn.execute("SELECT rev FROM record_revision WHERE id=1").fetchone()[0] != revision:
+                    raise _PlanChanged
+                embeddings_computed += mconn.executemany(
+                    "UPDATE records SET embedding=? WHERE id=? AND title IS ? AND content=? "
+                    "AND valid_to IS NULL AND embedding IS NULL", backfill).rowcount
+
                 mconn.executemany(
-                    "UPDATE records SET freshness_score = ?, tier = ?, last_confirmed_at = ? WHERE id = ?",
+                    "UPDATE records SET freshness_score = ?, tier = ?, last_confirmed_at = ? WHERE id = ? AND valid_to IS NULL",
                     decay_updates,
                 )
                 for (p, old_id), emb_blob in zip(to_promote, promo_vecs):
                     new_id = f"rec_{uuid.uuid4().hex[:12]}"
+                    mconn.execute("INSERT INTO promotions VALUES (?,?)", (p["id"], new_id))
                     promoted_id_map.append((p["id"], new_id))
                     if old_id:
                         mconn.execute(
@@ -253,57 +325,21 @@ class Maintainer:
                         INSERT INTO records
                         (id, kind, entity, content, tokens, evidence_quote, source_agent,
                          status, pinned, valid_from, created_at, freshness_score, tier, embedding,
-                         project, title, observed_at, slot_key, meta_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 1.0, 'hot', ?, ?, ?, ?, ?, ?)
+                         project, title, observed_at, slot_key, meta_json, source_path)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 1.0, 'hot', ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             new_id, p["kind"], p["entity"], p["content"], p["tokens"],
                             p["evidence_quote"], p["source_agent"], pinned, now_iso, now_iso, emb_blob,
                             p.get("project") or "", p["content"][:32], now_iso[:10], p.get("slot_key") or "",
                             p.get("meta_json") or "",
+                            "session://" + p["session_id"] if p["session_id"].startswith(("cc_", "codex_")) else "",
                         ),
                     )
                     mconn.execute("INSERT INTO records_fts (id, tokens) VALUES (?, ?)", (new_id, p["tokens"]))
 
-                if self.embedder.available:
-                    missing = mconn.execute(
-                        "SELECT id, title, content FROM records WHERE valid_to IS NULL AND embedding IS NULL AND tier IN ('hot', 'warm')"
-                    ).fetchall()
-                    if missing:
-                        for start in range(0, len(missing), 64):
-                            batch = missing[start : start + 64]
-                            vecs = self.embedder.embed_texts([f"{r['title'] or ''} {r['content']}".strip() for r in batch])
-                            if vecs:
-                                mconn.executemany(
-                                    "UPDATE records SET embedding = ? WHERE id = ?",
-                                    [(pack_vector(v), r["id"]) for r, v in zip(batch, vecs)],
-                                )
-                                embeddings_computed += len(vecs)
-
-            # 将已晋升提案在 usage.sqlite 中的信号迁移到正式 record_id
-            if promoted_id_map:
-                with self.store.connect_usage() as uconn:
-                    for old_pid, new_rid in promoted_id_map:
-                        uconn.execute(
-                            "UPDATE OR IGNORE usage_events SET record_id = ? WHERE record_id = ?",
-                            (new_rid, old_pid),
-                        )
-                        uconn.execute("DELETE FROM usage_events WHERE record_id = ?", (old_pid,))
-
-            with self.store.connect_staging() as sconn:
-                if to_drop_tombstone:
-                    sconn.executemany("DELETE FROM proposals WHERE id = ?", [(pid,) for pid in to_drop_tombstone])
-                if to_promote:
-                    sconn.executemany("DELETE FROM proposals WHERE id = ?", [(p["id"],) for p, _ in to_promote])
-                if to_park_conflict:
-                    sconn.executemany(
-                        "UPDATE proposals SET route_tier = 'T3_REVIEW' WHERE id = ?",
-                        [(pid,) for pid in to_park_conflict],
-                    )
-                sconn.execute(
-                    "UPDATE proposals SET route_tier = 'T3_REVIEW' WHERE route_tier = 'T1_PROVISIONAL' AND expires_at < ?",
-                    (now_iso,),
-                )
+            self._finalize(stage, promoted_id_map, to_drop_tombstone, to_park_conflict)
+            stage.commit()
 
         receipt = MaintainReceipt(
             run_at=now_iso,
@@ -317,11 +353,10 @@ class Maintainer:
             embeddings_computed=embeddings_computed,
             negative_flagged_ids=neg_flagged_ids,
         )
-        self._write_receipt(receipt)
+        if not dry_run:
+            self._write_receipt(receipt)
         return receipt
 
     def _write_receipt(self, receipt: MaintainReceipt) -> None:
         out = self.store.cfg.data_dir / "nightly-receipt.json"
-        tmp = out.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(asdict(receipt), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(out)
+        atomic_write(out, json.dumps(asdict(receipt), ensure_ascii=False, indent=2))

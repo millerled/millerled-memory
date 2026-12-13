@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import uuid
@@ -27,9 +28,10 @@ CREATE INDEX IF NOT EXISTS idx_tombstones_kind_ent ON tombstones(kind, entity, a
 """
 
 
-def compute_content_hash(kind: str, entity: str, content: str) -> str:
+def compute_content_hash(kind: str, entity: str, content: str, project: str | None = None) -> str:
     norm = " ".join(content.strip().lower().split())
-    return hashlib.sha256(f"{kind}|{entity.strip().lower()}|{norm}".encode("utf-8")).hexdigest()[:24]
+    scope = "" if project is None else project.strip().lower() + "|"
+    return hashlib.sha256(f"{kind}|{scope}{entity.strip().lower()}|{norm}".encode("utf-8")).hexdigest()[:24]
 
 
 def _jaccard(tokens_a: str, tokens_b: str) -> float:
@@ -58,30 +60,38 @@ class TombstoneLedger:
         with self.jsonl_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    @staticmethod
+    def _purge_pending(conn, kind, digest):
+        # Global tombstones also cover project-scoped and legacy proposal hashes.
+        rows = conn.execute("SELECT id,entity,content FROM proposals WHERE kind=?", (kind,)).fetchall()
+        conn.executemany("DELETE FROM proposals WHERE id=?", [
+            (r["id"],) for r in rows if compute_content_hash(kind, r["entity"] or "", r["content"]) == digest
+        ])
+
     def forget_record(self, record_id: str, *, reason: str = "") -> dict:
         """删除主库中的指定记录、清理 FTS5 索引、写入墓碑账本并清理同类暂存提案。"""
         rid = record_id.strip()
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self.store.connect_main_rw() as mconn:
-            row = mconn.execute(
-                "SELECT id, kind, entity, content, tokens FROM records WHERE id = ?",
-                (rid,),
+        with closing(self.store.connect_staging()) as sconn, sconn:
+            # One transaction rolls back both changes on SQL errors. WAL is not power-loss atomic across files.
+            sconn.execute("ATTACH DATABASE ? AS facts", (str(self.store.cfg.main_db),))
+            sconn.execute("BEGIN IMMEDIATE")
+            row = sconn.execute(
+                "SELECT kind,entity,content,tokens FROM facts.records WHERE id=?", (rid,)
             ).fetchone()
             if not row:
                 return {"ok": False, "reason": "record_not_found", "record_id": rid}
-
-            mconn.execute(
-                "UPDATE records SET status = 'deleted', valid_to = ?, tier = 'cold' WHERE id = ?",
-                (now_iso, rid),
-            )
-            mconn.execute("DELETE FROM records_fts WHERE id = ?", (rid,))
-
-        kind, entity, content, tokens = row["kind"], row["entity"] or "", row["content"], row["tokens"]
-        chash = compute_content_hash(kind, entity, content)
-        tid = f"tomb_{uuid.uuid4().hex[:12]}"
-
-        with self.store.connect_staging() as sconn:
+            prior = sconn.execute("SELECT id,content_hash FROM tombstones WHERE record_id=? AND active=1", (rid,)).fetchone()
+            kind, entity, content, tokens = row["kind"], row["entity"] or "", row["content"], row["tokens"]
+            chash = compute_content_hash(kind, entity, content)
+            tid = f"tomb_{uuid.uuid4().hex[:12]}"
+            sconn.execute("UPDATE facts.records SET status='deleted',valid_to=COALESCE(valid_to,?),tier='cold' WHERE id=?",
+                          (now_iso, rid))
+            sconn.execute("DELETE FROM facts.records_fts WHERE id=?", (rid,))
+            self._purge_pending(sconn, kind, chash)
+            if prior:
+                return {"ok": True, "tombstone_id": prior["id"], "record_id": rid, "content_hash": prior["content_hash"]}
             sconn.execute(
                 """
                 INSERT INTO tombstones
@@ -90,7 +100,6 @@ class TombstoneLedger:
                 """,
                 (tid, rid, chash, kind, entity, content, tokens, reason.strip(), now_iso),
             )
-            sconn.execute("DELETE FROM proposals WHERE content_hash = ?", (chash,))
 
         self._append_audit({
             "action": "forget", "tombstone_id": tid, "record_id": rid,
@@ -115,7 +124,7 @@ class TombstoneLedger:
                 """,
                 (tid, chash, kind, entity.strip(), content.strip(), tokens, reason.strip(), now_iso),
             )
-            sconn.execute("DELETE FROM proposals WHERE content_hash = ?", (chash,))
+            self._purge_pending(sconn, kind, chash)
 
         self._append_audit({
             "action": "block_pattern", "tombstone_id": tid, "kind": kind,
@@ -131,13 +140,14 @@ class TombstoneLedger:
         content: str,
         tokens: str | None = None,
         record_id: str = "",
+        transaction=None,
     ) -> dict | None:
         """检查候选记忆是否命中活跃墓碑（精确哈希 / record_id / 同类高相似）。"""
         chash = compute_content_hash(kind, entity, content)
         cand_tokens = tokens if tokens is not None else tokenize_bilingual(content)
         ent_low = (entity or "").strip().lower()
 
-        with self.store.connect_staging() as sconn:
+        with (nullcontext(transaction) if transaction is not None else self.store.connect_staging()) as sconn:
             exact = sconn.execute(
                 "SELECT id, record_id, kind, entity, reason, deleted_at FROM tombstones WHERE active = 1 AND (content_hash = ? OR (record_id != '' AND record_id = ?)) LIMIT 1",
                 (chash, record_id),

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import re
+import json
+import time
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -82,6 +86,8 @@ class CursorTracker:
         self.store = store
         with store.connect_staging() as conn:
             conn.executescript(CURSOR_SCHEMA)
+        store._ensure_columns(store.cfg.staging_db, "ingest_cursors",
+                              {"byte_offset": "INTEGER", "file_id": "TEXT", "tail": "BLOB"})
 
     def get_offset(self, path: Path) -> int:
         key = str(path.resolve())
@@ -97,15 +103,15 @@ class CursorTracker:
                 """
                 INSERT INTO ingest_cursors (source_path, last_line, updated_at)
                 VALUES (?, ?, ?)
-                ON CONFLICT(source_path) DO UPDATE SET last_line = excluded.last_line, updated_at = excluded.updated_at
+                ON CONFLICT(source_path) DO UPDATE SET last_line = excluded.last_line, updated_at = excluded.updated_at, byte_offset=NULL
                 """,
                 (key, int(line_no), now),
             )
 
 
-def ingest_turns(store: MemoryStore, turns: Iterable[SessionTurn]) -> dict:
+def ingest_turns(store: MemoryStore, turns: Iterable[SessionTurn], *, transaction=None, gate=None) -> dict:
     """将标准 SessionTurn 流蒸馏后喂入 WriteGate（自动经过凭证拦截 + 墓碑防复活）。"""
-    gate = WriteGate(store)
+    gate = gate or WriteGate(store)
     stats = {"turns_seen": 0, "candidates": 0, "accepted": 0, "blocked_credential": 0, "blocked_tombstone": 0}
     for turn in turns:
         stats["turns_seen"] += 1
@@ -115,6 +121,8 @@ def ingest_turns(store: MemoryStore, turns: Iterable[SessionTurn]) -> dict:
                 kind=cand["kind"],
                 content=cand["content"],
                 entity=cand["entity"],
+                project=turn.project,
+                transaction=transaction,
                 evidence_quote=cand["evidence_quote"],
                 source_agent=turn.source_agent,
                 session_id=turn.session_id,
@@ -128,3 +136,89 @@ def ingest_turns(store: MemoryStore, turns: Iterable[SessionTurn]) -> dict:
             elif res.get("reason") == "blocked_tombstone":
                 stats["blocked_tombstone"] += 1
     return stats
+
+
+def _boundary(stream, pos):
+    # Detect truncate-and-rewrite without persisting raw session fragments.
+    stream.seek(max(0, pos - 64))
+    return hashlib.blake2s(stream.read(min(pos, 64)), digest_size=16).digest()
+
+
+def collect_logs(store, base, source, skip, max_age_days, parse, ingest):
+    """Advance the cursor in the same transaction as each batch of proposals."""
+    CursorTracker(store)
+    gate = WriteGate(store)
+    totals = ingest_turns(store, [], gate=gate)
+    scanned = 0
+    cutoff = time.time() - max_age_days * 86400 if max_age_days is not None else None
+    for path in sorted(base.rglob("*.jsonl")):
+        if any(part in str(path.relative_to(base)).lower() for part in skip):
+            continue
+        try:
+            if cutoff is not None and path.stat().st_mtime < cutoff:
+                continue
+            stream = path.open("rb")
+        except OSError:
+            continue
+        key = str(path.resolve())
+        with stream, store.connect_staging() as conn:
+            stat = os.fstat(stream.fileno())
+            identity = f"{stat.st_dev}:{stat.st_ino}"
+            row = conn.execute("SELECT * FROM ingest_cursors WHERE source_path=?", (key,)).fetchone()
+            line = row["last_line"] if row else 0
+            pos = row["byte_offset"] if row else 0
+            if pos is None:
+                # Migrate the historical line cursor once.
+                for _ in range(line):
+                    if not stream.readline():
+                        line = 0
+                        stream.seek(0)
+                        break
+            elif pos:
+                if row["file_id"] != identity or pos > stat.st_size or _boundary(stream, pos) != row["tail"]:
+                    line = 0
+                    stream.seek(0)
+            expected = (row["last_line"], row["byte_offset"], row["updated_at"]) if row else None
+            first = True
+            while True:
+                turns = []
+                before = stream.tell()
+                for _ in range(256):
+                    raw = stream.readline()
+                    if not raw:
+                        break
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        if not raw.endswith(b"\n"):
+                            stream.seek(-len(raw), 1)
+                            break
+                        obj = None
+                    line += 1
+                    if isinstance(obj, dict):
+                        turn = parse(obj, path)
+                        if turn:
+                            turns.append(turn)
+                end = stream.tell()
+                if end == before and (not row or pos is not None):
+                    break
+                tail = _boundary(stream, end)
+                conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute("SELECT last_line,byte_offset,updated_at FROM ingest_cursors WHERE source_path=?", (key,)).fetchone()
+                if (tuple(current) if current else None) != expected:
+                    break
+                result = ingest(store, turns, transaction=conn, gate=gate)
+                stamp = datetime.now(timezone.utc).isoformat()
+                conn.execute("""INSERT OR REPLACE INTO ingest_cursors
+                    (source_path,last_line,updated_at,byte_offset,file_id,tail) VALUES (?,?,?,?,?,?)""",
+                    (key, line, stamp, end, identity, tail))
+                conn.commit()
+                for name, count in result.items():
+                    totals[name] += count
+                if first and end > before:
+                    scanned += 1
+                expected = (line, end, stamp)
+                first, pos = False, end
+                if end == before:
+                    break
+    return {"source": source, "files_scanned": scanned, **totals}

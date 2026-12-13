@@ -1,3 +1,5 @@
+**v2.8 运行入口** 见 [运行架构、验收和回滚](V2-ACCEPTANCE.md)。v2 使用 memory_mcp_v2.py、remote_mcp_bridge.py、memory_hook_v2.py、sync_vps_memory.py 和 python -m core.cli_commands。下方历史版说明、memoryctl.py 和旧包工具仍供归档恢复使用。
+
 # millerled 记忆系统
 
 目标是换任何 Agent 时都能接续同一份个人记忆。新 Agent 接入后能按需查到你的偏好、历史决定、工作流、避坑经验和项目进度，保留原有权限、确认状态和证据，无需从头介绍。

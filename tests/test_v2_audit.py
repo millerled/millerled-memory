@@ -1,0 +1,476 @@
+"""Regression coverage for the December v2 audit. All writes use temporary stores."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import json
+import shutil
+import sqlite3
+
+import pytest
+
+from adapters import codex
+from core.compiler import ViewCompiler
+from core.config import MemoryConfig
+from core.embeddings import LocalEmbedder
+from core.maintainer import Maintainer
+from core.quality import report
+from core.retrieval import Retriever
+from core.sources import verify_local
+from core.store import MemoryStore
+from core.tombstone import TombstoneLedger
+from core.write_gate import WriteGate
+from memory_mcp_v2 import create_server_v2
+from sync_vps_memory import daily_snapshot, open_local_queue_store, pull_from_vps
+
+
+@pytest.fixture
+def config(tmp_path):
+    path = tmp_path / "memory.yaml"
+    path.write_text(f"storage:\n  data_dir: '{(tmp_path/'data').as_posix()}'\n"
+                    f"  export_dir: '{(tmp_path/'views').as_posix()}'\n"
+                    f"  obsidian_vault: '{(tmp_path/'vault').as_posix()}'\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def store(config):
+    return MemoryStore(MemoryConfig.load(config))
+
+
+def add(store, text="alphatest", project="A", **kwargs):
+    return WriteGate(store).propose(kind="rule", project=project, entity="shared",
+                                    content=text, source_agent="tester", session_id="s", **kwargs)["id"]
+
+
+def test_project_hop(store):
+    add(store)
+    add(store, "betatest", "B")
+    Maintainer(store).run()
+    hits = Retriever(store).recall("alphatest", project="A", agent_id="a", session_id="s")
+    assert [r["project"] for r in hits] == ["A"]
+
+
+def test_forget_invalidates_live_cache(store):
+    emb = LocalEmbedder(enabled=True, embed_fn=lambda texts: [[1., 0.] for _ in texts])
+    add(store)
+    Maintainer(store, emb).run()
+    r = Retriever(store, emb)
+    def lookup():
+        return r.recall("zzzz", agent_id="a", session_id="s")
+    rid = lookup()[0]["id"]
+    if r._vec_cache_np is not None:
+        assert all(vec is None for _, vec in r._vec_cache_rows)
+    assert TombstoneLedger(store).forget_record(rid)["ok"]
+    assert not lookup()
+
+
+def test_tombstone_clears_all_pending_scopes(store):
+    for project in ["", "A", "B"]:
+        add(store, project=project)
+    TombstoneLedger(store).add_pattern(kind="rule", entity="shared", content="alphatest")
+    assert not Retriever(store)._recall_single("alphatest")
+
+
+def test_interrupt_partial_rotation_project(store, tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    path = root / "log.jsonl"
+    turn = json.dumps(dict(role="user", text="请记住每次发版前必须先跑 ruff check。", cwd=r"D:\src\atlas"))
+    path.write_text(turn+"\n"+turn[:15], encoding="utf-8")
+    original = codex.ingest_turns
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("interrupted")
+    monkeypatch.setattr(codex, "ingest_turns", interrupt)
+    with pytest.raises(RuntimeError):
+        codex.collect_codex(store, root=root)
+    monkeypatch.setattr(codex, "ingest_turns", original)
+    assert codex.collect_codex(store, root=root)["accepted"] == 1
+    with store.connect_staging() as conn:
+        assert tuple(conn.execute("SELECT project,mention_count FROM proposals").fetchone()) == ("atlas", 1)
+    with path.open("a", encoding="utf-8") as out:
+        out.write(turn[15:]+"\n")
+    assert codex.collect_codex(store, root=root)["turns_seen"] == 1
+    assert codex.collect_codex(store, root=root)["turns_seen"] == 0
+    path.write_text(turn+"\n", encoding="utf-8")
+    assert codex.collect_codex(store, root=root)["turns_seen"] == 1
+
+
+def test_expired_never_promoted(store):
+    add(store)
+    with store.connect_staging() as conn:
+        conn.execute("UPDATE proposals SET expires_at='2000-01-01'")
+    assert not Retriever(store)._recall_single("alphatest")
+    assert Maintainer(store).run().promoted_count == 0
+    with store.connect_staging() as conn:
+        assert conn.execute("SELECT route_tier FROM proposals").fetchone()[0] == "T3_REVIEW"
+
+
+def test_batch_slot_conflict(store):
+    add(store, slot_key="proj.one")
+    add(store, "betatest", slot_key="proj.one")
+    result = Maintainer(store).run()
+    assert (result.promoted_count, result.parked_conflict_count) == (1, 1)
+
+
+@pytest.mark.parametrize("mode", ["literal", "lexical"])
+def test_source_modes(store, mode):
+    add(store)
+    Maintainer(store).run()
+    result = Retriever(store).search_sources("alphatest", search_mode=mode)
+    assert result["count"] == 1
+    assert result["matches"][0]["source_verified"] is None
+
+
+def test_local_verification_boundary(store, tmp_path):
+    vault = store.cfg.obsidian_vault
+    vault.mkdir()
+    rows = []
+    for p in (vault / "one.md", tmp_path / "other.md"):
+        p.write_text("sample", encoding="utf-8")
+        rows.append(dict(source_path=str(p), evidence_quote="sample", source_verified=None))
+    verify_local(rows, store.cfg)
+    assert [row["source_verified"] for row in rows] == [True, None]
+
+
+def test_crash_after_main_commit(store):
+    pid = add(store)
+    with store.connect_usage() as db:
+        db.execute("INSERT INTO usage_events(ts,session_id,agent_id,record_id,signal) VALUES('t','s','a',?,'recalled')", (pid,))
+        db.execute("CREATE TRIGGER crash BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT,'stop'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        Maintainer(store).run()
+    with store.connect_usage() as db:
+        db.execute("DROP TRIGGER crash")
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        ids = db.execute("SELECT id FROM records").fetchall()
+        assert len(ids) == 1
+    with store.connect_usage() as db:
+        assert db.execute("SELECT record_id FROM usage_events").fetchone()[0] == ids[0][0]
+    with store.connect_staging() as db:
+        assert not db.execute("SELECT * FROM proposals").fetchall()
+
+
+def call(server, name, **kwargs):
+    result = asyncio.run(server.call_tool(name, kwargs))
+    assert not result.is_error
+    return result.structured_content
+
+
+def test_feedback_scope(config):
+    server = create_server_v2(config)
+    def ack(agent, session):
+        return call(server, "ack_memory", record_ids=["x"], outcome="wrong",
+                    session_id=session, agent_id=agent)["newly_recorded"]
+    assert [ack("a","s"), ack("a","s"), ack("b","s"), ack("a","t")] == [1,0,1,1]
+
+
+def test_handoff_compare_and_export(config, monkeypatch):
+    server = create_server_v2(config)
+    def save(expected):
+        return call(server, "save_handoff", project="p", content="test record", expected_updated_at=expected)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(save, ["absent", "absent"]))
+    assert sum(r["ok"] for r in results) == 1
+    stamp = next(r["updated_at"] for r in results if r["ok"])
+    def fail(_):
+        raise OSError("simulated")
+    monkeypatch.setattr(ViewCompiler, "compile_all", fail)
+    updated = save(stamp)
+    assert updated["ok"] and not updated["views_updated"]
+    assert not save(stamp)["ok"]
+
+
+def test_queue_minimal(store):
+    q = open_local_queue_store(store.cfg)
+    assert q.cfg.staging_db.exists() and not q.cfg.main_db.exists() and not q.cfg.usage_db.exists()
+
+
+def test_unchanged_snapshot_and_restore(store, tmp_path, monkeypatch):
+    add(store)
+    Maintainer(store).run()
+    from types import SimpleNamespace
+    monkeypatch.setattr("sync_vps_memory.subprocess.run",
+                        lambda *a, **k: SimpleNamespace(returncode=0, stdout=b'{"skipped":true}\n'))
+    assert pull_from_vps(store.cfg, {"ssh_host":"dummy","ssh_key":"dummy"})["skipped"]
+    today = daily_snapshot(store.cfg)
+    assert (today / ".complete").exists()
+    for i in range(1,9):
+        daily_snapshot(store.cfg, datetime.now()+timedelta(days=i))
+    days = sorted(today.parent.iterdir())
+    assert len(days) == 7
+    restored = tmp_path / "restored"
+    shutil.copytree(days[-1], restored)
+    with sqlite3.connect(restored / "main.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM records").fetchone()[0] == 1
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_quality_denominators(store, tmp_path):
+    labels = tmp_path / "observations.jsonl"
+    labels.write_text('{"date":"2026-11-02","hit":true}\n{"date":"2026-11-03","hit":false}\n'
+                      '{"date":"2026-12-01","handoff_success":true}\n', encoding="utf-8")
+    result = report(store.cfg, labels)
+    assert result["2026-11"]["manual"]["hit"]["rate"] == 0.5
+    assert result["2026-12"]["manual"]["hit"]["rate"] is None
+
+
+def test_legacy_cursor_and_digest(store, tmp_path):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    path = root / "old.jsonl"
+    line = json.dumps(dict(role="user", text="请记住每次发版前必须先跑 ruff check。")) + "\n"
+    path.write_text(line * 2, encoding="utf-8")
+    with store.connect_staging() as db:
+        db.execute("CREATE TABLE ingest_cursors(source_path TEXT PRIMARY KEY,last_line INTEGER,updated_at TEXT)")
+        db.execute("INSERT INTO ingest_cursors VALUES(?,1,'old')", (str(path.resolve()),))
+    assert codex.collect_codex(store, root=root)["turns_seen"] == 1
+    assert codex.collect_codex(store, root=root)["turns_seen"] == 0
+    with store.connect_staging() as db:
+        assert tuple(db.execute("SELECT last_line,length(tail) FROM ingest_cursors").fetchone()) == (2, 16)
+
+
+def test_vector_without_numpy(store, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    emb = LocalEmbedder(enabled=True, embed_fn=lambda texts: [[1., 0.] for _ in texts])
+    add(store)
+    Maintainer(store, emb).run()
+    r = Retriever(store, emb)
+    assert r._recall_single("zzzz")[0]["content"] == "alphatest"
+    assert r._vec_cache_np is None
+
+
+def test_session_source_local(store, tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    logs = tmp_path / ".codex" / "sessions"
+    logs.mkdir(parents=True)
+    text = "请记住每次发版前必须先跑 ruff check。"
+    path = logs / "demo.jsonl"
+    path.write_text(json.dumps({"role":"user","text":text})+"\n", encoding="utf-8")
+    queue = open_local_queue_store(store.cfg)
+    assert codex.collect_codex(queue, root=logs)["accepted"] == 1
+    result = [{"source_path":"session://codex_demo", "evidence_quote":text, "source_verified":None}]
+    verify_local(result, store.cfg)
+    assert result[0]["source_verified"] is True
+
+
+def test_safe_sync_failure_exit(store, config, monkeypatch):
+    import sync_vps_memory as sync
+    monkeypatch.setattr(sync, "_load_target_cfg", lambda _: {})
+    monkeypatch.setattr(sync, "push_local_sessions", lambda *_: {"ok":True})
+    monkeypatch.setattr(sync, "pull_from_vps", lambda *a, **k: {"ok":True})
+    monkeypatch.setattr("sys.argv", ["sync_vps_memory.py", "sync", "--config", str(config)])
+    assert sync.main() == 0
+    stamp = store.cfg.data_dir / "sync-health.json"
+    first = json.loads(stamp.read_text())["last_success"]
+    monkeypatch.setattr(sync, "push_local_sessions", lambda *_: {"ok":False})
+    assert sync.main() == 1
+    result = json.loads(stamp.read_text())
+    assert result["ok"] is False and result["last_success"] == first
+
+def test_dry_run_preserves_last_receipt(store):
+    add(store)
+    receipt = store.cfg.data_dir / "nightly-receipt.json"
+    receipt.write_text("previous", encoding="utf-8")
+    assert Maintainer(store).run(dry_run=True).dry_run
+    assert receipt.read_text(encoding="utf-8") == "previous"
+
+
+def test_replaced_mirror_without_revision(store):
+    emb = LocalEmbedder(enabled=True, embed_fn=lambda texts: [[1., 0.] for _ in texts])
+    add(store)
+    Maintainer(store, emb).run()
+    r = Retriever(store, emb)
+    assert r._recall_single("zzzz")
+    with store.connect_main_rw() as db:
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            db.execute(f"DROP TRIGGER records_{op}")
+        db.execute("DROP TABLE record_revision")
+        db.execute("UPDATE records SET tier='cold'")
+    assert not r._recall_single("zzzz")
+
+def test_withdrawn_while_embedding(store):
+    pid = add(store)
+    def withdraw(texts):
+        with store.connect_staging() as db:
+            db.execute("DELETE FROM proposals WHERE id=?", (pid,))
+        return [[1., 0.] for _ in texts]
+    result = Maintainer(store, LocalEmbedder(enabled=True, embed_fn=withdraw)).run()
+    assert result.promoted_count == 0
+    assert not Retriever(store)._recall_single("alphatest")
+
+
+def test_parallel_maintenance(store):
+    from threading import Barrier
+    add(store)
+    barrier = Barrier(2)
+    def embed(texts):
+        barrier.wait(timeout=10)
+        return [[1., 0.] for _ in texts]
+    def run(_):
+        return Maintainer(store, LocalEmbedder(enabled=True, embed_fn=embed)).run().promoted_count
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(run, range(2))) == [0, 1]
+    with store.connect_main_ro() as db:
+        assert db.execute("SELECT count(*) FROM records").fetchone()[0] == 1
+
+
+def test_late_ack_resolves_and_deduplicates(store, config):
+    pid = add(store)
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    server = create_server_v2(config)
+    for key, expected in ((pid,1), (rid,0)):
+        result = call(server, "ack_memory", record_ids=[key], session_id="retry", outcome="used")
+        assert result["newly_recorded"] == expected
+    with store.connect_usage() as db:
+        assert db.execute("SELECT record_id FROM usage_events").fetchone()[0] == rid
+
+
+def test_legacy_handoff_history(store, config):
+    with store.connect_main_rw() as db:
+        db.execute("INSERT INTO handoffs VALUES ('one','old','yesterday',5)")
+    with store.connect_staging() as db:
+        db.execute("INSERT INTO handoffs VALUES ('two','other','today',1)")
+    server = create_server_v2(config)
+    assert call(server, "health")["handoffs"] == 2
+    assert not call(server, "save_handoff", project="one", content="new", expected_updated_at="absent")["ok"]
+    assert call(server, "save_handoff", project="one", content="new", expected_updated_at="yesterday")["version"] == 6
+    with store.connect_staging() as db:
+        assert db.execute("SELECT content FROM handoff_history").fetchone()[0] == "old"
+
+
+def test_forget_rolls_back_and_retries(store):
+    add(store)
+    Maintainer(store).run()
+    ledger = TombstoneLedger(store)
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    with store.connect_staging() as db:
+        db.execute("CREATE TRIGGER fail BEFORE INSERT ON tombstones BEGIN SELECT RAISE(ABORT,'stop'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.forget_record(rid)
+    assert Retriever(store)._recall_single("alphatest")[0]["id"] == rid
+    with store.connect_staging() as db:
+        db.execute("DROP TRIGGER fail")
+    assert ledger.forget_record(rid) == ledger.forget_record(rid)
+    assert len(ledger.list_active()) == 1
+
+
+def test_restore_refuses_corrupt_or_existing_destination(store, tmp_path):
+    from core.recovery import restore
+    add(store)
+    Maintainer(store).run()
+    snapshot = daily_snapshot(store.cfg)
+    target = tmp_path / "drill"
+    assert restore(snapshot, target)["views"] == 7
+    with pytest.raises(FileExistsError):
+        restore(snapshot, target)
+    with sqlite3.connect(snapshot / "main.sqlite") as db:
+        db.execute("DELETE FROM records_fts")
+    db.close()
+    invalid = tmp_path / "invalid"
+    with pytest.raises(ValueError, match="FTS"):
+        restore(snapshot, invalid)
+    assert not invalid.exists()
+
+
+def test_snapshot_requires_complete_ledger(store, tmp_path):
+    from core.recovery import restore
+    add(store)
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    TombstoneLedger(store).forget_record(rid)
+    snap = daily_snapshot(store.cfg)
+    assert restore(snap, tmp_path / "complete")["tombstones"] == 1
+    (snap / "tombstones.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="tombstone"):
+        restore(snap, tmp_path / "partial")
+
+
+def test_literal_and_title_scope(store):
+    add(store, "alphatest")
+    add(store, "betatest", "B")
+    Maintainer(store).run()
+    with store.connect_main_rw() as db:
+        db.execute("UPDATE records SET title='project_100% done'")
+    r = Retriever(store)
+    assert r.search_sources("%")["count"] == 0
+    assert r.search_sources("_")["count"] == 0
+    hits = r._recall_single("project_100%", project="A")
+    assert [row["content"] for row in hits] == ["alphatest"]
+    assert not r._recall_single("project_100%", project="B", kinds=["decision"])
+
+
+def test_audit_never_logs_usage(store):
+    from core.quality import audit
+    add(store)
+    Maintainer(store).run()
+    data = audit(store.cfg)
+    assert data["title"]["top1"] == data["prefix"]["top1"] == 1
+    with store.connect_usage() as db:
+        assert db.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
+
+
+def test_repeated_maintenance_no_revision_churn(store):
+    add(store)
+    m = Maintainer(store)
+    m.run()
+    m.run()
+    with store.connect_main_ro() as db:
+        rev = db.execute("SELECT rev FROM record_revision").fetchone()[0]
+    m.run()
+    with store.connect_main_ro() as db:
+        assert db.execute("SELECT rev FROM record_revision").fetchone()[0] == rev
+
+
+def test_mixed_dimensions_and_cache_change(store):
+    from core.embeddings import pack_vector
+    for label in ("alpha", "beta"):
+        add(store, label, label)
+    Maintainer(store).run()
+    with store.connect_main_rw() as db:
+        db.execute("UPDATE records SET entity=project")  # Isolate vector scoring from entity expansion.
+        db.execute("UPDATE records SET embedding=? WHERE project='alpha'", (pack_vector([1.,0.]),))
+        db.execute("UPDATE records SET embedding=? WHERE project='beta'", (pack_vector([1.,0.,0.]),))
+    vec = [1.,0.]
+    r = Retriever(store, LocalEmbedder(enabled=True, embed_fn=lambda texts: [vec]))
+    assert [x["project"] for x in r._recall_single("unrelated")] == ["alpha"]
+    vec.append(0.)
+    assert [x["project"] for x in r._recall_single("unrelated")] == ["beta"]
+
+
+def test_parallel_feedback_exactly_once_per_session(store):
+    add(store)
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    def write(i):
+        return store.record_usage([("2026-12-13", f"s{i%12}", "local", rid, "confirmed_used", 0, 0.)])
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(write, range(96))) == 12
+
+
+def test_old_table_upgrade_before_index(store):
+    with store.connect_main_rw() as db:
+        db.execute("DROP INDEX idx_live_title")
+        db.execute("ALTER TABLE records DROP COLUMN title")
+    MemoryStore(store.cfg)
+    with store.connect_main_ro() as db:
+        assert "title" in {r[1] for r in db.execute("PRAGMA table_info(records)")}
+        assert "idx_live_title" in {r[1] for r in db.execute("PRAGMA index_list(records)")}
+
+
+def test_recall_readonly_mode(store):
+    reader = MemoryStore(store.cfg, readonly=True)
+    with reader.connect_usage() as db, pytest.raises(sqlite3.OperationalError):
+        db.execute("DELETE FROM usage_events")
+    with reader.connect_main_rw() as db, pytest.raises(sqlite3.OperationalError):
+        db.execute("DELETE FROM records")
+    with reader.connect_staging() as db, pytest.raises(sqlite3.OperationalError):
+        db.execute("DELETE FROM proposals")

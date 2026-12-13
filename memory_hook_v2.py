@@ -78,20 +78,7 @@ def _load_resident(store: MemoryStore) -> str:
 
 def _load_merged_handoffs(store: MemoryStore) -> list[dict]:
     """合并 main.sqlite 与 staging.sqlite 的 handoffs（同名项目由 staging 覆盖主库）。"""
-    handoff_map: dict[str, dict] = {}
-    with store.connect_main_ro() as mconn:
-        for r in mconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall():
-            d = dict(r)
-            proj = (d.get("project") or "").strip()
-            if proj:
-                handoff_map[proj] = d
-    with store.connect_staging() as sconn:
-        for r in sconn.execute("SELECT project, content, updated_at FROM handoffs").fetchall():
-            d = dict(r)
-            proj = (d.get("project") or "").strip()
-            if proj:
-                handoff_map[proj] = d
-    return list(handoff_map.values())
+    return list(store.handoffs().values())
 
 
 def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, client: str = "hook", session_id: str = "default") -> str:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import hashlib
+from contextlib import nullcontext
 import json
 import re
 import uuid
@@ -13,7 +13,7 @@ from .lessons import (
 )
 from .retrieval import tokenize_bilingual
 from .store import MemoryStore
-from .tombstone import TombstoneLedger
+from .tombstone import TombstoneLedger, compute_content_hash
 
 try:
     from memory_sensitive import contains_credential as _contains_credential
@@ -54,22 +54,24 @@ class WriteGate:
         project: str = "",
         slot_key: str = "",
         meta_json: str = "",
+        transaction=None,
     ) -> dict:
         # 闸门 1：明文凭证硬拦截
         if has_credential(content) or has_credential(evidence_quote) or has_credential(meta_json):
             return {"accepted": False, "reason": "blocked_credential"}
 
-        # 闸门 1.5：显式删除账本防复活拦截
-        if not override_tombstone:
-            tomb = self.tombstones.match(kind=kind, entity=entity, content=content)
-            if tomb:
-                return {"accepted": False, "reason": "blocked_tombstone", "tombstone_id": tomb["id"], "match_type": tomb["match_type"]}
-
-        norm = " ".join(content.strip().lower().split())
-        chash = hashlib.sha256(f"{kind}|{project.lower()}|{entity.lower()}|{norm}".encode("utf-8")).hexdigest()[:24]
+        chash = compute_content_hash(kind, entity, content, project)
         now = datetime.now(timezone.utc)
 
-        with self.store.connect_staging() as conn:
+        with (nullcontext(transaction) if transaction is not None else self.store.connect_staging()) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            # 闸门 1.5：显式删除账本防复活拦截
+            if not override_tombstone:
+                tomb = self.tombstones.match(kind=kind, entity=entity, content=content, transaction=conn)
+                if tomb:
+                    return {"accepted": False, "reason": "blocked_tombstone", "tombstone_id": tomb["id"], "match_type": tomb["match_type"]}
+
             existing = conn.execute(
                 "SELECT id, mention_count, distinct_agents, route_tier FROM proposals WHERE content_hash = ?",
                 (chash,),
@@ -82,8 +84,9 @@ class WriteGate:
                 if len(agents) >= 2 and new_tier == "T2_NIGHTLY":
                     new_tier = "T1_PROVISIONAL"
                 conn.execute(
-                    "UPDATE proposals SET mention_count = mention_count + 1, distinct_agents = ?, route_tier = ? WHERE id = ?",
-                    (json.dumps(agents), new_tier, existing["id"]),
+                    "UPDATE proposals SET mention_count = mention_count + 1, distinct_agents = ?, route_tier = ?, expires_at=COALESCE(expires_at, ?) WHERE id = ?",
+                    (json.dumps(agents), new_tier, (now + timedelta(days=7)).isoformat()
+                     if new_tier == "T1_PROVISIONAL" else None, existing["id"]),
                 )
                 return {"accepted": True, "id": existing["id"], "route_tier": new_tier, "merged": True}
 

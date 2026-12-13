@@ -1,10 +1,27 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from .config import MemoryConfig
 
-MAIN_SCHEMA = """
+_HANDOFF_SCHEMA = """
+CREATE TABLE IF NOT EXISTS handoffs (
+    project TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS handoff_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    content TEXT NOT NULL,
+    saved_at TEXT NOT NULL
+);
+"""
+
+MAIN_SCHEMA = _HANDOFF_SCHEMA + """
+CREATE TABLE IF NOT EXISTS promotions (proposal_id TEXT PRIMARY KEY, record_id TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -32,20 +49,14 @@ CREATE TABLE IF NOT EXISTS records (
     slot_key TEXT DEFAULT '',
     meta_json TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS record_revision (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL);
+INSERT OR IGNORE INTO record_revision VALUES (1,0);
+""" + "".join(f"""
+CREATE TRIGGER IF NOT EXISTS records_{op} AFTER {op} ON records
+BEGIN UPDATE record_revision SET rev=rev+1 WHERE id=1; END;
+""" for op in ("INSERT", "UPDATE", "DELETE")) + """
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
     id UNINDEXED, tokens, tokenize='porter unicode61'
-);
-CREATE TABLE IF NOT EXISTS handoffs (
-    project TEXT PRIMARY KEY,
-    content TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS handoff_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project TEXT NOT NULL,
-    content TEXT NOT NULL,
-    saved_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY,
@@ -63,11 +74,17 @@ CREATE TABLE IF NOT EXISTS record_entities (
     PRIMARY KEY(record_id, entity_id)
 );
 CREATE INDEX IF NOT EXISTS idx_records_project ON records(project);
+CREATE INDEX IF NOT EXISTS idx_vec_len ON records(length(embedding))
+WHERE valid_to IS NULL AND tier IN ('hot','warm');
+CREATE INDEX IF NOT EXISTS idx_live_title ON records(title COLLATE NOCASE)
+WHERE valid_to IS NULL AND status='active';
+CREATE INDEX IF NOT EXISTS idx_live_entity ON records(entity, freshness_score DESC)
+WHERE valid_to IS NULL AND status='active';
 CREATE INDEX IF NOT EXISTS idx_entities_label ON entities(label);
 CREATE INDEX IF NOT EXISTS idx_aliases_to ON aliases(to_id);
 """
 
-STAGING_SCHEMA = """
+STAGING_SCHEMA = _HANDOFF_SCHEMA + """
 CREATE TABLE IF NOT EXISTS proposals (
     id TEXT PRIMARY KEY,
     content_hash TEXT NOT NULL,
@@ -90,18 +107,6 @@ CREATE TABLE IF NOT EXISTS proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_hash ON proposals(content_hash);
 CREATE INDEX IF NOT EXISTS idx_proposals_tier ON proposals(route_tier);
-CREATE TABLE IF NOT EXISTS handoffs (
-    project TEXT PRIMARY KEY,
-    content TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS handoff_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project TEXT NOT NULL,
-    content TEXT NOT NULL,
-    saved_at TEXT NOT NULL
-);
 """
 
 USAGE_SCHEMA = """
@@ -157,50 +162,86 @@ _EXTRA_PROPOSAL_COLS = {
 
 
 class MemoryStore:
-    def __init__(self, cfg: MemoryConfig):
+    def __init__(self, cfg: MemoryConfig, *, queue_only=False, readonly=False):
         self.cfg = cfg
+        self.readonly = readonly
+        if readonly:
+            return
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
-        self._init_db(cfg.main_db, MAIN_SCHEMA)
-        self._ensure_columns(cfg.main_db, "records", _EXTRA_RECORD_COLS)
-        self._init_db(cfg.staging_db, STAGING_SCHEMA)
-        self._ensure_columns(cfg.staging_db, "proposals", _EXTRA_PROPOSAL_COLS)
-        self._init_db(cfg.usage_db, USAGE_SCHEMA)
+        self._init_db(cfg.staging_db, STAGING_SCHEMA, "proposals", _EXTRA_PROPOSAL_COLS)
+        if not queue_only:
+            self._init_db(cfg.main_db, MAIN_SCHEMA, "records", _EXTRA_RECORD_COLS)
+            self._init_db(cfg.usage_db, USAGE_SCHEMA)
 
     @staticmethod
-    def _init_db(path: Path, schema: str) -> None:
-        with sqlite3.connect(path, timeout=15.0) as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA busy_timeout=15000;")
+    def _init_db(path: Path, schema: str, table=None, columns=None):
+        with closing(sqlite3.connect(path, timeout=15.0)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            if table:
+                MemoryStore._upgrade(conn, table, columns)
             conn.executescript(schema)
 
     @staticmethod
-    def _ensure_columns(db_path: Path, table: str, cols_spec: dict[str, str]) -> None:
-        with sqlite3.connect(db_path, timeout=15.0) as conn:
-            existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            for col, typ in cols_spec.items():
-                if col not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    def _upgrade(conn, table, columns):
+        # Older mirrors may lack columns referenced by indexes in the current schema.
+        names = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if names and not columns.keys() <= names:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                names = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                for col, typ in columns.items():
+                    if col not in names:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+
+    @staticmethod
+    def _ensure_columns(db_path, table, cols_spec):
+        with closing(sqlite3.connect(db_path, timeout=15.0)) as conn:
+            MemoryStore._upgrade(conn, table, cols_spec)
+
+    @staticmethod
+    def _connect(path: Path, *, readonly=False) -> sqlite3.Connection:
+        target = path.as_uri() + "?mode=ro" if readonly else path
+        conn = sqlite3.connect(target, uri=readonly, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def connect_main_ro(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(f"{self.cfg.main_db.as_uri()}?mode=ro", uri=True, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return self._connect(self.cfg.main_db, readonly=True)
 
     def connect_main_rw(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.cfg.main_db, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=15000;")
-        return conn
+        return self._connect(self.cfg.main_db, readonly=self.readonly)
 
     def connect_staging(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.cfg.staging_db, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=15000;")
-        return conn
+        return self._connect(self.cfg.staging_db, readonly=self.readonly)
 
     def connect_usage(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.cfg.usage_db, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=15000;")
-        return conn
+        return self._connect(self.cfg.usage_db, readonly=self.readonly)
+
+    def handoffs(self, *, content=True):
+        fields = "project, updated_at" + (", content" if content else "")
+        result = {}
+        for connect in (self.connect_main_ro, self.connect_staging):
+            with closing(connect()) as db:
+                for row in db.execute(f"SELECT {fields} FROM handoffs"):
+                    if project := row["project"].strip():
+                        result[project] = dict(row)
+        return result
+
+    def record_usage(self, events):
+        """Resolve late acknowledgements while holding the same writer lock as promotion cleanup."""
+        if not events:
+            return 0
+        with closing(self.connect_usage()) as usage, usage:
+            usage.execute("BEGIN IMMEDIATE")
+            pending = {e[3] for e in events if e[3].startswith("prop_")}
+            mapping = {}
+            if pending:
+                with closing(self.connect_main_ro()) as main:
+                    if main.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='promotions'").fetchone():
+                        marks = ",".join("?" for _ in pending)
+                        mapping = dict(main.execute(
+                            f"SELECT proposal_id,record_id FROM promotions WHERE proposal_id IN ({marks})", tuple(pending)))
+            return usage.executemany(
+                "INSERT OR IGNORE INTO usage_events(ts,session_id,agent_id,record_id,signal,rank,score) VALUES(?,?,?,?,?,?,?)",
+                [(ts, sid, agent, mapping.get(rid, rid), signal, rank, score)
+                 for ts, sid, agent, rid, signal, rank, score in events]).rowcount

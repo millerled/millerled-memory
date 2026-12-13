@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -31,7 +32,8 @@ from core.compiler import ViewCompiler
 from core.config import MemoryConfig
 from core.retrieval import Retriever
 from core.store import MemoryStore
-from core.write_gate import WriteGate, has_credential
+from core.handoffs import save_project_handoff
+from core.write_gate import WriteGate
 
 ReadOnly = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 SafeWrite = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -88,6 +90,10 @@ def create_server_v2(
     write_gate = WriteGate(store)
     compiler = ViewCompiler(store)
 
+    def feedback_session(agent, sid):
+        # Explicit client IDs preserve retry deduplication. Anonymous HTTP calls have no shared session.
+        return json.dumps([agent, sid if sid and sid != "default" else uuid.uuid4().hex], ensure_ascii=False)
+
     instructions = SERVER_INSTRUCTIONS
     if tool_mode == "public-gated":
         instructions += (
@@ -110,14 +116,12 @@ def create_server_v2(
         with store.connect_main_ro() as mconn:
             active = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL").fetchone()[0]
             total = mconn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
-            handoffs_legacy = mconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
             entities = mconn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
             aliases = mconn.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
             vec_cnt = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL AND embedding IS NOT NULL").fetchone()[0]
         with store.connect_staging() as sconn:
             pending = sconn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0]
-            handoffs_stg = sconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
-            handoffs = max(handoffs_stg, handoffs_legacy)
+        handoffs = len(store.handoffs(content=False))
         payload: dict[str, Any] = {
             "status": "ok",
             "service": srv_name,
@@ -156,7 +160,7 @@ def create_server_v2(
             query,
             project=project,
             agent_id=eff_agent,
-            session_id=session_id,
+            session_id=feedback_session(eff_agent, session_id),
             top_k=capped_k,
             include_warm=include_warm,
             kinds=list(kinds) if kinds else None,
@@ -267,20 +271,10 @@ def create_server_v2(
             signal = "confirmed_used" if outcome == "used" else "negative_signal"
             eff_agent = _resolve_effective_agent(agent_id, agent_default)
             now = datetime.now(timezone.utc).isoformat()
+            session_id = feedback_session(eff_agent, session_id)
             cleaned_ids = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
-            recorded = 0
-            if cleaned_ids:
-                with store.connect_usage() as uconn:
-                    for rid in cleaned_ids:
-                        cur = uconn.execute(
-                            """
-                            INSERT OR IGNORE INTO usage_events
-                            (ts, session_id, agent_id, record_id, signal, rank, score)
-                            VALUES (?, ?, ?, ?, ?, 0, 0.0)
-                            """,
-                            (now, session_id, eff_agent, rid, signal),
-                        )
-                        recorded += cur.rowcount
+            recorded = store.record_usage([(now, session_id, eff_agent, rid, signal, 0, 0.)
+                                           for rid in cleaned_ids])
             return {
                 "ok": True,
                 "signal": signal,
@@ -299,40 +293,15 @@ def create_server_v2(
             expected_updated_at: str | None = None,
         ) -> dict[str, Any]:
             """按用户明确要求保存或更新项目交接并保留历史版本。"""
-            proj = project.strip()
-            if has_credential(content):
-                return {"ok": False, "reason": "blocked_credential"}
-            now = datetime.now(timezone.utc).isoformat()
-            with store.connect_staging() as conn:
-                cur = conn.execute("SELECT content, updated_at, version FROM handoffs WHERE project = ?", (proj,)).fetchone()
-                if expected_updated_at == "absent" and cur is not None:
-                    return {"ok": False, "reason": "conflict_exists", "current_updated_at": cur["updated_at"]}
-                if expected_updated_at not in (None, "absent") and cur is not None and cur["updated_at"] != expected_updated_at:
-                    return {"ok": False, "reason": "conflict_stale", "current_updated_at": cur["updated_at"]}
-                if cur is not None:
-                    conn.execute(
-                        "INSERT INTO handoff_history (project, content, saved_at) VALUES (?, ?, ?)",
-                        (proj, cur["content"], cur["updated_at"]),
-                    )
-                    new_ver = int(cur["version"]) + 1
-                else:
-                    new_ver = 1
-                conn.execute(
-                    """
-                    INSERT INTO handoffs (project, content, updated_at, version)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(project) DO UPDATE SET
-                        content = excluded.content,
-                        updated_at = excluded.updated_at,
-                        version = excluded.version
-                    """,
-                    (proj, content.strip(), now, new_ver),
-                )
+            result = save_project_handoff(store, project, content, expected_updated_at)
+            if not result["ok"]:
+                return result
             try:
                 compiler.compile_all()
-            except Exception:
-                pass
-            return {"ok": True, "project": proj, "version": new_ver, "updated_at": now}
+                result["views_updated"] = True
+            except Exception as exc:
+                result.update(views_updated=False, export_error=type(exc).__name__)
+            return result
 
     @server.tool(annotations=ReadOnly, structured_output=True)
     def person_graph(

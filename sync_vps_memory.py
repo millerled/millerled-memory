@@ -32,7 +32,7 @@ from core.config import MemoryConfig
 from core.lessons import parse_lesson_meta
 from core.store import MemoryStore
 from core.write_gate import WriteGate, has_credential
-from remote_mcp_bridge import RemoteMCPClient
+from core.remote_client import RemoteMCPClient
 
 MAX_QUEUE_RETRIES = 3
 
@@ -305,7 +305,7 @@ def open_local_queue_store(cfg: MemoryConfig) -> MemoryStore:
         sessions_db=queue_dir / "sessions.sqlite",
         vector_enabled=False,
     )
-    qstore = MemoryStore(queue_cfg)
+    qstore = MemoryStore(queue_cfg, queue_only=True)
     if not _read_local_cursors(queue_cfg.staging_db):
         existing_cursors = _read_local_cursors(cfg.staging_db)
         if existing_cursors:
@@ -387,6 +387,37 @@ def enqueue_offline_ack(
     }
 
 
+def daily_snapshot(cfg: MemoryConfig, day=None) -> Path:
+    """Publish a complete daily backup, including days with unchanged remote data."""
+    root = cfg.data_dir.parent / "backups" / "vps-daily"
+    today = root / (day or datetime.now()).strftime("%Y-%m-%d")
+    today.mkdir(parents=True, exist_ok=True)
+    marker = today / ".complete"
+    names = ("main.sqlite", "staging.sqlite", "usage.sqlite")
+    tomb = cfg.data_dir / "tombstones.jsonl"
+    if marker.is_file() and all((today / n).is_file() for n in names) and (
+            not tomb.is_file() or (today / tomb.name).is_file()):
+        return today
+    marker.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=today) as temp:
+        for name in names:
+            source = cfg.data_dir / name
+            with closing(sqlite3.connect(source.as_uri()+"?mode=ro", uri=True)) as src, closing(
+                sqlite3.connect(Path(temp) / name)) as dst:
+                src.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError(name)
+        if tomb.is_file():
+            shutil.copy2(tomb, Path(temp) / tomb.name)
+        for path in Path(temp).iterdir():
+            path.replace(today / path.name)
+    marker.touch()
+    completed = sorted(d for d in root.glob("????-??-??") if (d / ".complete").is_file())
+    for old in completed[:-7]:
+        shutil.rmtree(old)
+    return today
+
+
 def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
     """Pull WAL-safe SQLite backups, tombstones, and compiled views from VPS using fingerprint pre-check."""
     ssh_host = target.get("ssh_host")
@@ -432,6 +463,7 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any], *, force: bool = Fa
     header = json.loads(res.stdout[:nl_idx].decode("utf-8"))
     fp = str(header.get("fingerprint") or "")
     if header.get("skipped"):
+        daily_snapshot(cfg)
         return {"ok": True, "skipped": True, "fingerprint": fp, "updated": []}
 
     archive_bytes = res.stdout[nl_idx + 1 :]
@@ -479,23 +511,7 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any], *, force: bool = Fa
         )
         tmp_state.replace(state_file)
 
-    snap_root = cfg.data_dir.parent / "backups" / "vps-daily"
-    today_dir = snap_root / datetime.now().strftime("%Y-%m-%d")
-    if not today_dir.exists():
-        today_dir.mkdir(parents=True, exist_ok=True)
-        for db_name in ("main.sqlite", "staging.sqlite", "usage.sqlite"):
-            src_db = cfg.data_dir / db_name
-            if src_db.is_file():
-                with closing(sqlite3.connect(src_db, timeout=15.0)) as sc, closing(sqlite3.connect(today_dir / db_name)) as dc:
-                    sc.backup(dc)
-        tomb = cfg.data_dir / "tombstones.jsonl"
-        if tomb.is_file():
-            shutil.copy2(tomb, today_dir / "tombstones.jsonl")
-        if snap_root.is_dir():
-            old_dirs = sorted(d for d in snap_root.iterdir() if d.is_dir())[:-7]
-            for od in old_dirs:
-                shutil.rmtree(od, ignore_errors=True)
-
+    daily_snapshot(cfg)
     return {"ok": True, "skipped": False, "fingerprint": fp, "updated": sorted(updated_files), "cursors_preserved": len(saved_cursors)}
 
 
@@ -562,7 +578,9 @@ async def _push_queue_async(
             tool_name, args_payload = _build_remote_tool_call(it)
             try:
                 res = await client.rpc("tools/call", {"name": tool_name, "arguments": args_payload})
-                if res.get("isError"):
+                if (res.get("structuredContent") or {}).get("accepted") is False:
+                    failed_props.append((str(it["id"]), str(res["structuredContent"].get("reason", "rejected"))))
+                elif res.get("isError"):
                     failed_props.append((str(it["id"]), str(res.get("content") or "remote_isError")[:240]))
                 else:
                     pushed_prop_ids.append(str(it["id"]))
@@ -701,7 +719,7 @@ def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any], *, scan_logs:
 
     push_res = asyncio.run(_push_queue_async(str(url), str(token) if token else None, pending, pending_acks))
     dead_moved = _record_queue_outcomes(qstore, push_res)
-    ok = push_res["transient_error"] is None
+    ok = not (push_res["transient_error"] or push_res["failed_props"] or push_res["failed_acks"])
 
     return {
         "ok": ok,
@@ -808,7 +826,7 @@ def main() -> int:
                 out["push"] = push_local_sessions(cfg, target)
                 if target.get("ssh_host") and target.get("ssh_key"):
                     out["push_traces"] = push_hook_traces(cfg, target)
-                if not out["push"].get("ok"):
+                if not out["push"].get("ok") or not out.get("push_traces", {}).get("ok", True):
                     rc = 1
             except Exception as exc:
                 out["push"] = {"ok": False, "error": str(exc)}
@@ -819,6 +837,19 @@ def main() -> int:
             except Exception as exc:
                 out["pull"] = {"ok": False, "error": str(exc)}
                 rc = 1
+        if args.action == "sync":
+            stamp = cfg.data_dir / "sync-health.json"
+            state = {"ok": rc == 0, "attempt": datetime.now(timezone.utc).isoformat()}
+            if not rc:
+                state["last_success"] = state["attempt"]
+            elif stamp.is_file():
+                try:
+                    state["last_success"] = json.loads(stamp.read_text(encoding="utf-8")).get("last_success")
+                except (ValueError, OSError):
+                    pass
+            tmp = stamp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            tmp.replace(stamp)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return rc
 

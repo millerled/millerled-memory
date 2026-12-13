@@ -2,9 +2,17 @@ name: CI
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --dev
-      - run: uv run pytest tests/test_core_loop.py tests/test_golden_regression.py -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --dev --extra http --python ${{ matrix.python }}
+      - run: uv run --no-sync pytest tests/test_core_loop.py tests/test_golden_regression.py tests/test_mcp_http.py tests/test_v2_audit.py -v

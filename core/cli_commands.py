@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .compiler import ViewCompiler
+from .files import atomic_write
 from .config import MemoryConfig
 from .maintainer import Maintainer
 from .store import MemoryStore
@@ -109,6 +110,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return 1
 
     with store.connect_staging() as sconn:
+        sconn.execute("BEGIN IMMEDIATE")
         row = sconn.execute("SELECT id, route_tier FROM proposals WHERE id = ?", (pid,)).fetchone()
         if not row:
             print(f"未找到提案：{pid}", file=sys.stderr)
@@ -118,7 +120,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             print(f"[millerled-memory review] 已驳回并移除提案 {pid}")
             return 0
         # approve -> 升级为 T1_PROVISIONAL，可选立即晋升并重编视图
-        sconn.execute("UPDATE proposals SET route_tier = 'T1_PROVISIONAL' WHERE id = ?", (pid,))
+        sconn.execute("UPDATE proposals SET route_tier = 'T1_PROVISIONAL', expires_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','+7 days') WHERE id = ?", (pid,))
 
     if args.promote:
         receipt = Maintainer(store).run(force=False)
@@ -182,11 +184,13 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         if not args.report_only:
             out["evaluation"] = judge.evaluate_pending(limit=args.limit, dry_run=args.dry_run)
         rep = judge.build_report()
+        from .quality import report
+        out["monthly"] = report(cfg)
         out["report"] = rep
         if not args.dry_run and (args.write_report or not args.report_only):
             cfg.export_dir.mkdir(parents=True, exist_ok=True)
             rp = cfg.export_dir / "JUDGE_REPORT.md"
-            rp.write_text(judge.render_report_markdown(rep), encoding="utf-8")
+            atomic_write(rp, judge.render_report_markdown(rep))
             out["report_path"] = str(rp)
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -225,7 +229,40 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_restore(args):
+    from .recovery import restore
+    print(json.dumps(restore(args.snapshot, args.destination), ensure_ascii=False))
+    return 0
+
+
+def _cmd_audit(args):
+    from .quality import audit
+    result = audit(MemoryConfig.load(args.config))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(any(result[k]["foreign"] or result[k]["duplicate_queries"] for k in ("title", "prefix")))
+
+
+def _cmd_quality(args):
+    from .quality import report
+    print(json.dumps(report(MemoryConfig.load(args.config), args.labels), ensure_ascii=False, indent=2))
+    return 0
+
+
 def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
+    recovery = subparsers.add_parser("restore", help="校验并恢复日快照到新目录，拒绝覆盖")
+    recovery.add_argument("snapshot", type=Path)
+    recovery.add_argument("destination", type=Path)
+    recovery.set_defaults(func=_cmd_restore)
+
+    audit = subparsers.add_parser("audit", help="只读核验本地原文与热温层标题检索，仅输出汇总")
+    audit.add_argument("--config", required=True)
+    audit.set_defaults(func=_cmd_audit)
+
+    quality = subparsers.add_parser("quality", help="按月汇总评审、使用与人工核验结果")
+    quality.add_argument("--config")
+    quality.add_argument("--labels", type=Path)
+    quality.set_defaults(func=_cmd_quality)
+
     p_maint = subparsers.add_parser("maintain", help="执行夜间闭环维护：衰减沉底、冲突晋升、向量回填、熔断与视图编译")
     p_maint.add_argument("--config", default=None, help="指定 config.yaml 路径")
     p_maint.add_argument("--dry-run", action="store_true", help="仅试算并输出回执，不落盘")
