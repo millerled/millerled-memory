@@ -102,6 +102,59 @@ with lock_path.open("a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 """
 
+_REMOTE_PUSH_TRACES_SCRIPT = r"""
+import contextlib, json, sys
+from pathlib import Path
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+base = Path(sys.argv[1]).expanduser()
+data_dir = base / "data"
+data_dir.mkdir(parents=True, exist_ok=True)
+lock_path = data_dir / ".sync.lock"
+trace_path = data_dir / "hook_traces.jsonl"
+incoming = sys.stdin.read().splitlines()
+
+with lock_path.open("a+") as lf:
+    if fcntl is not None:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    try:
+        existing_ids = set()
+        if trace_path.is_file():
+            for line in trace_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    tid = str(json.loads(line).get("trace_id") or "")
+                    if tid:
+                        existing_ids.add(tid)
+                except Exception:
+                    continue
+        appended = 0
+        with trace_path.open("a", encoding="utf-8") as fh:
+            for line in incoming:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except Exception:
+                    continue
+                tid = str(obj.get("trace_id") or "")
+                if not tid or tid in existing_ids:
+                    continue
+                existing_ids.add(tid)
+                fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                appended += 1
+        print(json.dumps({"ok": True, "appended": appended}))
+    finally:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+"""
+
 
 def _load_target_cfg(args: argparse.Namespace) -> dict[str, Any]:
     data: dict[str, Any] = {}
@@ -663,6 +716,71 @@ def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any], *, scan_logs:
     }
 
 
+def push_hook_traces(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
+    """Incrementally push local Hook injection traces to VPS hook_traces.jsonl for cloud Judge."""
+    import base64
+
+    ssh_host = target.get("ssh_host")
+    ssh_key = target.get("ssh_key")
+    remote_base = str(target.get("remote_base") or "~/.millerled-memory")
+    trace_file = cfg.data_dir / "hook_traces.jsonl"
+    if not trace_file.is_file() or not ssh_host or not ssh_key:
+        return {"ok": True, "skipped": True, "appended": 0}
+
+    cursor_file = cfg.data_dir / ".vps-traces-cursor.json"
+    prev_offset = 0
+    if cursor_file.is_file():
+        try:
+            prev_offset = int(json.loads(cursor_file.read_text(encoding="utf-8")).get("offset") or 0)
+        except Exception:
+            prev_offset = 0
+
+    raw_bytes = trace_file.read_bytes()
+    last_nl = raw_bytes.rfind(b"\n")
+    if last_nl == -1:
+        return {"ok": True, "skipped": True, "appended": 0}
+    end_offset = last_nl + 1
+    if end_offset < prev_offset:
+        prev_offset = 0
+    delta_bytes = raw_bytes[prev_offset:end_offset]
+    if not delta_bytes.strip():
+        return {"ok": True, "skipped": True, "appended": 0}
+
+    script_b64 = base64.b64encode(_REMOTE_PUSH_TRACES_SCRIPT.encode("utf-8")).decode("ascii")
+    py_one_liner = f"import base64; exec(base64.b64decode({script_b64!r}).decode('utf-8'))"
+    remote_cmd = f"python3 -c {shlex.quote(py_one_liner)} {shlex.quote(remote_base)}"
+    ssh_cmd = [
+        "ssh.exe" if Path("C:/Windows/System32/OpenSSH/ssh.exe").exists() else "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-i", str(ssh_key),
+        str(ssh_host),
+        remote_cmd,
+    ]
+    res = subprocess.run(
+        ssh_cmd,
+        input=delta_bytes,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"SSH trace push failed ({res.returncode}): {res.stderr.decode('utf-8', errors='replace')}")
+    parsed = json.loads(res.stdout.decode("utf-8").strip() or "{}")
+
+    tmp_cur = cursor_file.with_name(f".{cursor_file.name}.tmp")
+    tmp_cur.write_text(
+        json.dumps({"offset": end_offset, "updated_at": datetime.now(timezone.utc).isoformat()}, indent=2),
+        encoding="utf-8",
+    )
+    tmp_cur.replace(cursor_file)
+    return {"ok": bool(parsed.get("ok", True)), "skipped": False, "appended": int(parsed.get("appended") or 0)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("pull", "push-sessions", "sync"))
@@ -688,6 +806,8 @@ def main() -> int:
         if args.action in ("push-sessions", "sync"):
             try:
                 out["push"] = push_local_sessions(cfg, target)
+                if target.get("ssh_host") and target.get("ssh_key"):
+                    out["push_traces"] = push_hook_traces(cfg, target)
                 if not out["push"].get("ok"):
                     rc = 1
             except Exception as exc:

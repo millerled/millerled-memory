@@ -659,5 +659,54 @@ def test_sse_receive_passthrough_401_ratelimit_and_limiter_pruning(tmp_path: Pat
         assert statuses == [401, 401, 401, 429]
 
 
+def test_push_hook_traces_incremental_and_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import shlex
+    import subprocess
+    import sys
+    from core.config import MemoryConfig
+    from sync_vps_memory import push_hook_traces
+
+    cfg_local = _write_test_cfg(tmp_path / "local")
+    cfg = MemoryConfig.load(cfg_local)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    trace_fp = cfg.data_dir / "hook_traces.jsonl"
+    remote_dir = tmp_path / "remote_base"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+
+    trace_fp.write_text(
+        json.dumps({"trace_id": "tr_1", "prompt": "p1", "items": []}) + "\n"
+        + json.dumps({"trace_id": "tr_2", "prompt": "p2", "items": []}) + "\n",
+        encoding="utf-8",
+    )
+
+    real_run = subprocess.run
+
+    def _fake_ssh_run(cmd, input=b"", **kwargs):
+        # Extract the remote python3 -c <py> <remote_base> payload from the ssh argv tail
+        remote_cmdline = shlex.split(cmd[-1])
+        assert remote_cmdline[0] == "python3" and remote_cmdline[1] == "-c"
+        local_cmd = [sys.executable, "-c", remote_cmdline[2], remote_cmdline[3]]
+        return real_run(local_cmd, input=input, capture_output=True, check=False)
+
+    monkeypatch.setattr(subprocess, "run", _fake_ssh_run)
+    target = {"ssh_host": "dummy@host", "ssh_key": "dummy.key", "remote_base": remote_dir.as_posix()}
+
+    res1 = push_hook_traces(cfg, target)
+    assert res1["ok"] is True and res1["skipped"] is False and res1["appended"] == 2
+    res2 = push_hook_traces(cfg, target)
+    assert res2["ok"] is True and res2["skipped"] is True and res2["appended"] == 0
+
+    # Append one duplicate trace_id and one new trace_id
+    with trace_fp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"trace_id": "tr_2", "prompt": "dup", "items": []}) + "\n")
+        fh.write(json.dumps({"trace_id": "tr_3", "prompt": "p3", "items": []}) + "\n")
+    res3 = push_hook_traces(cfg, target)
+    assert res3["ok"] is True and res3["appended"] == 1
+    remote_lines = (remote_dir / "data" / "hook_traces.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(remote_lines) == 3
+
+
+
 
 
