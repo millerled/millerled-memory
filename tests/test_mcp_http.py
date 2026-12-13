@@ -253,3 +253,61 @@ def test_remote_mcp_bridge_stdio_to_http_end_to_end(tmp_path: Path) -> None:
         uv_srv.should_exit = True
         th.join(timeout=5)
 
+
+def test_remote_mcp_bridge_offline_fallback_readonly(tmp_path: Path) -> None:
+    import sys
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from core.config import MemoryConfig
+    from core.maintainer import Maintainer
+    from core.store import MemoryStore
+    from core.write_gate import WriteGate
+
+    cfg = _write_test_cfg(tmp_path)
+    store = MemoryStore(MemoryConfig.load(cfg))
+    WriteGate(store).propose(
+        kind="decision",
+        entity="backup",
+        project="OfflineFallback",
+        content="云端断网时允许降级读取本地同步备份镜像，同时禁止写入防止分叉。",
+        source_agent="codex",
+        session_id="s-off",
+        explicit_user_intent=True,
+        confidence=0.92,
+    )
+    assert Maintainer(store).run().promoted_count == 1
+
+    async def _exercise() -> None:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=[
+                "-I",
+                "-B",
+                str(Path(__file__).resolve().parent.parent / "remote_mcp_bridge.py"),
+                "--url",
+                "http://127.0.0.1:9/unreachable-mcp",
+                "--default-agent",
+                "antigravity",
+                "--timeout",
+                "0.5",
+                "--fallback-config",
+                str(cfg),
+            ],
+        )
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer, read_timeout_seconds=15) as session:
+                await session.initialize()
+                rec = await session.call_tool("recall", {"query": "断网 降级 读取本地同步备份"})
+                assert not rec.is_error
+                assert rec.structured_content["offline_fallback"] is True
+                assert any("OfflineFallback" in it["project"] for it in rec.structured_content["items"])
+
+                bad_write = await session.call_tool(
+                    "propose_memory",
+                    {"kind": "decision", "content": "离线时不允许写入本地以防分叉"},
+                )
+                assert bad_write.is_error
+
+    asyncio.run(_exercise())
+
+

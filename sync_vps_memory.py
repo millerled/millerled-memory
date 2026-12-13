@@ -6,10 +6,12 @@ import argparse
 import asyncio
 import io
 import json
+import shutil
 import sqlite3
 import subprocess
 import tarfile
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +166,25 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
                     updated_files.append(f"views/{src.name}")
 
     _restore_local_cursors(cfg.staging_db, saved_cursors)
+
+    # Keep rolling daily local snapshot backup (up to 7 days) under backups/vps-daily/YYYY-MM-DD
+    snap_root = cfg.data_dir.parent / "backups" / "vps-daily"
+    today_dir = snap_root / datetime.now().strftime("%Y-%m-%d")
+    if not today_dir.exists():
+        today_dir.mkdir(parents=True, exist_ok=True)
+        for db_name in ("main.sqlite", "staging.sqlite", "usage.sqlite"):
+            src_db = cfg.data_dir / db_name
+            if src_db.is_file():
+                with sqlite3.connect(src_db, timeout=15.0) as sc, sqlite3.connect(today_dir / db_name) as dc:
+                    sc.backup(dc)
+        tomb = cfg.data_dir / "tombstones.jsonl"
+        if tomb.is_file():
+            shutil.copy2(tomb, today_dir / "tombstones.jsonl")
+        if snap_root.is_dir():
+            old_dirs = sorted(d for d in snap_root.iterdir() if d.is_dir())[:-7]
+            for od in old_dirs:
+                shutil.rmtree(od, ignore_errors=True)
+
     return {"ok": True, "updated": sorted(updated_files), "cursors_preserved": len(saved_cursors)}
 
 

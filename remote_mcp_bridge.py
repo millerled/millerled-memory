@@ -113,8 +113,25 @@ def create_bridge_server(
     default_agent: str = "unknown-agent",
     server_name: str = "miller memory.mcp",
     timeout: float = 20.0,
+    fallback_config: str | Path | None = None,
 ) -> Server[RemoteMCPClient]:
     """Create a low-level MCP stdio Server proxying all tools to the remote VPS HTTPS MCP."""
+    _READ_ONLY_TOOLS = frozenset({"health", "recall", "person_graph", "search_sources", "profile"})
+    _local_ro_cache: dict[str, Any] = {}
+
+    def _get_local_ro():
+        if not fallback_config:
+            return None
+        if "srv" not in _local_ro_cache:
+            from memory_mcp_v2 import create_server_v2
+
+            _local_ro_cache["srv"] = create_server_v2(
+                fallback_config,
+                tool_mode="read-only",
+                default_agent=default_agent,
+                server_name=server_name,
+            )
+        return _local_ro_cache["srv"]
 
     @asynccontextmanager
     async def _lifespan(_server: Server[RemoteMCPClient]):
@@ -123,8 +140,14 @@ def create_bridge_server(
 
     async def _on_list_tools(ctx, params):
         client = ctx.lifespan_context
-        res = await client.rpc("tools/list", params.model_dump(exclude_none=True) if params else {})
-        return types.ListToolsResult.model_validate(res)
+        try:
+            res = await client.rpc("tools/list", params.model_dump(exclude_none=True) if params else {})
+            return types.ListToolsResult.model_validate(res)
+        except Exception:
+            local_ro = _get_local_ro()
+            if local_ro is not None:
+                return types.ListToolsResult(tools=await local_ro.list_tools())
+            raise
 
     async def _on_call_tool(ctx, params):
         client = ctx.lifespan_context
@@ -132,6 +155,36 @@ def create_bridge_server(
         try:
             res = await client.rpc("tools/call", {"name": params.name, "arguments": patched_args})
             return types.CallToolResult.model_validate(res)
+        except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+            is_5xx = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code >= 500
+            if is_5xx and fallback_config:
+                if params.name in _READ_ONLY_TOOLS:
+                    local_ro = _get_local_ro()
+                    if local_ro is not None:
+                        local_res = await local_ro.call_tool(params.name, patched_args)
+                        if isinstance(local_res, types.CallToolResult):
+                            sc = dict(local_res.structured_content or {})
+                            sc["offline_fallback"] = True
+                            note = "[OFFLINE_LOCAL_BACKUP] 云端主库暂不可达，已降级读取本地备份。\n"
+                            blocks = [types.TextContent(type="text", text=note)] + list(local_res.content)
+                            return types.CallToolResult(
+                                content=blocks,
+                                structuredContent=sc if local_res.structured_content is not None else None,
+                                isError=local_res.is_error,
+                            )
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=f"云端主库暂不可达（{exc}），为避免主库与本地分叉已拒绝写入；仅支持本地备份只读检索。",
+                        )
+                    ],
+                    isError=True,
+                )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Remote memory server error: {exc}")],
+                isError=True,
+            )
         except Exception as exc:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"Remote memory server error: {exc}")],
@@ -160,6 +213,7 @@ async def _run_bridge(args: argparse.Namespace) -> None:
         default_agent=args.default_agent,
         server_name=args.server_name,
         timeout=args.timeout,
+        fallback_config=args.fallback_config,
     )
     init_opts = server.create_initialization_options()
     async with stdio_server() as (read_stream, write_stream):
@@ -177,6 +231,7 @@ def main() -> None:
     parser.add_argument("--default-agent", default="unknown-agent", help="Client attribution id")
     parser.add_argument("--server-name", default="miller memory.mcp", help="Local MCP server display name")
     parser.add_argument("--timeout", type=float, default=20.0, help="HTTP request timeout seconds")
+    parser.add_argument("--fallback-config", default=None, help="Optional local config.yaml for offline read-only fallback")
     args = parser.parse_args()
 
     import anyio
