@@ -1,6 +1,28 @@
 # millerled 记忆系统
 
-目标是换任何 Agent 时都能接续同一份个人记忆。新 Agent 接入后能按需查到你的偏好、历史决定、工作流和项目进度，保留原有权限、确认状态和证据，无需从头介绍。
+目标是换任何 Agent 时都能接续同一份个人记忆。新 Agent 接入后能按需查到你的偏好、历史决定、工作流、避坑经验和项目进度，保留原有权限、确认状态和证据，无需从头介绍。
+
+## 云端主库托管、上传与处理周期（v2.4+ 当前现行架构）
+
+当前版本已彻底解耦 Hermes，采用 **VPS 7×24 云端唯一主库 + 本机自动镜像与 7 天备份 + 多客户端共享 MCP** 架构（核心源码：`memory_mcp_v2.py`、`remote_mcp_bridge.py`、`sync_vps_memory.py`、`memory_hook_v2.py`）：
+
+### 何时上传（写入云端）
+| 写入来源 | 上传时机 | 进入层级与生效速度 | 说明 |
+| --- | --- | --- | --- |
+| Antigravity / Claude Code / Codex（via `remote_mcp_bridge.py` 连 Admin MCP） | **调用 MCP 时实时直传**（0 秒延迟） | `record_lesson`、高置信用户明确指令（`>=0.85`）或 `>=2` Agent 共识进 `T1_PROVISIONAL` **立即可召回**；其余进 `T2_STAGING` | 完整 9 工具（含 `save_handoff`），断网时读操作自动降级本地备份、写操作明确拒绝防分叉 |
+| Muse / 远程 Web AI（`:8443` `public-gated` 入口） | **调用 MCP 时实时直传**（0 秒延迟） | 同上，默认归因调用端（如 `muse`） | 开放 8 工具（读 + 受控暂存写入），禁用 `save_handoff` |
+| 本机 Claude Code / Codex 历史会话采集 | **登录自启 + 每 15 分钟自动扫描**（`MillerledMemoryVpsSync`）+ **每日 `03:35`** | 增量扫描近 14 天新增对话 → `local-ingest` 队列逐条推入云端 `staging.sqlite` | 仅在云端接收成功后删除本地队列对应项；断网自动顺延重试 |
+
+### 何时处理（巩固 / 向量 / 衰减 / 镜像 / 备份）
+| 处理任务 | 执行时间与位置 | 具体动作 |
+| --- | --- | --- |
+| 云端夜间巩固与视图重编 | **每日 `03:15`（VPS `millerled-memory-nightly.timer`）** | 执行 `maintain`（`T1/T2` 去重晋升入 `main.sqlite`、bitemporal 冲突归档、回填 `BAAI/bge-small-zh-v1.5` 512 维向量、按 `observed_at` 与 `confirmed_used` 计算衰减及防雪崩熔断）+ `export`（重编 7 份 `.md` 视图） |
+| 云→端镜像拉取 | **登录自启 + 每 15 分钟**（`MillerledMemoryVpsSync`）+ **每日 `03:35`**（`Millerled-memory-nightly`） | 通过 SQLite 在线 `.backup()` 拉回 `main/staging/usage.sqlite`、`tombstones.jsonl` 与全部视图，保留本机采集游标；供本机 `memory-hook.cmd` 以 `< 50ms` 零网络延迟注入上下文 |
+| 本地滚动冷备 | **每日首次同步自动生成**（`backups/vps-daily/YYYY-MM-DD/`） | 完整热备三库与墓碑账本，自动滚动保留最近 **7 天** |
+
+---
+
+> 以下为早期 v1 本机只读与 Hermes 时代保留的历史说明，供参考：
 
 本机只读 MCP 复用 Hermes 已有的个人知识网络。Hermes 是现有数据来源和维护宿主之一，其他客户端可以在 Hermes 关闭时读取同一份索引。现有项目保留数据库键 `Hermes记忆体系`，用于定位交接和项目记录。
 

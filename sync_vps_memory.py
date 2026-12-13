@@ -190,31 +190,34 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "updated": sorted(updated_files), "cursors_preserved": len(saved_cursors)}
 
 
-async def _push_proposals_async(url: str, token: str | None, items: list[dict[str, Any]]) -> int:
-    pushed = 0
+async def _push_proposals_async(url: str, token: str | None, items: list[dict[str, Any]]) -> list[str]:
+    pushed_ids: list[str] = []
     async with RemoteMCPClient(url, bearer_token=token, timeout=20.0) as client:
         for it in items:
-            res = await client.rpc(
-                "tools/call",
-                {
-                    "name": "propose_memory",
-                    "arguments": {
-                        "kind": it["kind"],
-                        "content": it["content"],
-                        "source_agent": it["source_agent"],
-                        "session_id": it["session_id"],
-                        "entity": it.get("entity") or "",
-                        "evidence_quote": it.get("evidence_quote") or "",
-                        "explicit_user_intent": float(it.get("confidence") or 0.0) >= 0.89,
-                        "confidence": float(it.get("confidence") or 0.75),
-                        "project": it.get("project") or "",
-                        "slot_key": it.get("slot_key") or "",
+            try:
+                res = await client.rpc(
+                    "tools/call",
+                    {
+                        "name": "propose_memory",
+                        "arguments": {
+                            "kind": it["kind"],
+                            "content": it["content"],
+                            "source_agent": it["source_agent"],
+                            "session_id": it["session_id"],
+                            "entity": it.get("entity") or "",
+                            "evidence_quote": it.get("evidence_quote") or "",
+                            "explicit_user_intent": float(it.get("confidence") or 0.0) >= 0.89,
+                            "confidence": float(it.get("confidence") or 0.75),
+                            "project": it.get("project") or "",
+                            "slot_key": it.get("slot_key") or "",
+                        },
                     },
-                },
-            )
-            if not res.get("isError"):
-                pushed += 1
-    return pushed
+                )
+                if not res.get("isError"):
+                    pushed_ids.append(str(it["id"]))
+            except Exception:
+                break
+    return pushed_ids
 
 
 def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
@@ -253,18 +256,19 @@ def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, 
             ).fetchall()
         ]
 
-    pushed = 0
+    pushed_ids: list[str] = []
     if pending:
-        pushed = asyncio.run(_push_proposals_async(str(url), str(token) if token else None, pending))
-        with qstore.connect_staging() as sconn:
-            sconn.execute("DELETE FROM proposals")
+        pushed_ids = asyncio.run(_push_proposals_async(str(url), str(token) if token else None, pending))
+        if pushed_ids:
+            with qstore.connect_staging() as sconn:
+                sconn.executemany("DELETE FROM proposals WHERE id = ?", [(pid,) for pid in pushed_ids])
 
     return {
-        "ok": True,
+        "ok": len(pushed_ids) == len(pending),
         "claude_code": cc_res,
         "codex": cx_res,
         "queued": len(pending),
-        "pushed": pushed,
+        "pushed": len(pushed_ids),
     }
 
 
@@ -283,12 +287,23 @@ def main() -> int:
     cfg = MemoryConfig.load(args.config)
     target = _load_target_cfg(args)
     out: dict[str, Any] = {}
+    rc = 0
     if args.action in ("push-sessions", "sync"):
-        out["push"] = push_local_sessions(cfg, target)
+        try:
+            out["push"] = push_local_sessions(cfg, target)
+            if not out["push"].get("ok"):
+                rc = 1
+        except Exception as exc:
+            out["push"] = {"ok": False, "error": str(exc)}
+            rc = 1
     if args.action in ("pull", "sync"):
-        out["pull"] = pull_from_vps(cfg, target)
+        try:
+            out["pull"] = pull_from_vps(cfg, target)
+        except Exception as exc:
+            out["pull"] = {"ok": False, "error": str(exc)}
+            rc = 1
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
