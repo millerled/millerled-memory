@@ -33,3 +33,10 @@ def test_labeled_replay_uses_prior_other_session_evidence(tmp_path):
         replay(timeline, [dict(cases[1], expected=["1"])], tmp_path, 8)
     with pytest.raises(ValueError, match="case row"):
         replay(timeline, [dict(cases[1], session="writer")], tmp_path, 8)
+
+    # Both independently labeled sources must still match after same-time dedup.
+    duplicate = dict(timeline[0], id="copy", session="another-writer")
+    copies = [cases[1], dict(cases[1], session="another-reader", expected=["copy"])]
+    result = replay([*timeline, duplicate], copies, tmp_path, 8)
+    assert result["promoted_events"] == 2
+    assert result["totals"]["top1"] == result["totals"]["available"] == 2

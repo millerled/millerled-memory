@@ -133,7 +133,8 @@ def replay(events, cases, scratch, top_k):
                                        source_agent="replay", session_id=incoming["session"],
                                        explicit_user_intent=True)
                     if res.get("accepted"):
-                        proposals[res["id"]] = incoming["id"]
+                        # The write gate may merge overlapping reports before promotion.
+                        proposals.setdefault(res["id"], set()).add(incoming["id"])
                     incoming = next(events, None)
                     if incoming is None or incoming["at"] != Clock.instant:
                         maintain.run(force=True)
@@ -144,28 +145,31 @@ def replay(events, cases, scratch, top_k):
                     with closing(store.connect_main_ro()) as db:
                         promoted.update((rid, proposals[pid]) for pid, rid in db.execute(
                             "SELECT proposal_id,record_id FROM promotions") if pid in proposals)
-                        visible = {promoted[rid]: tier for rid, tier in db.execute(
+                        visible = {rid: tier for rid, tier in db.execute(
                             "SELECT id,tier FROM records WHERE valid_to IS NULL AND status='active'")
                             if rid in promoted}
                     frozen = Clock.instant
                 warm = case.get("include_warm", True)
                 rows = reader._recall_single(case["query"], project=case["project"], include_warm=warm, top_k=top_k)
-                ids = [promoted.get(r["id"], proposals.get(r["id"])) for r in rows]
+                sources = [promoted.get(r["id"], proposals.get(r["id"], ())) for r in rows]
                 expected, obsolete = set(case["expected"]), set(case.get("obsolete", []))
                 available = ("hot", "warm") if warm else ("hot",)
                 m = dict(cases=1, positives=int(bool(expected)), negatives=int(not expected),
-                         available=int(any(visible.get(i) in available for i in expected)),
-                         top1=int(bool(ids) and ids[0] in expected), topk=int(bool(expected.intersection(ids))),
+                         available=int(any(visible[rid] in available and not expected.isdisjoint(promoted[rid])
+                                           for rid in visible)),
+                         top1=int(bool(sources) and not expected.isdisjoint(sources[0])),
+                         topk=int(any(not expected.isdisjoint(src) for src in sources)),
                          false_hits=int(not expected and bool(rows)), obsolete_cases=int(bool(obsolete)),
-                         obsolete_top1=int(bool(ids) and ids[0] in obsolete),
-                         obsolete_topk=int(bool(obsolete.intersection(ids))),
+                         obsolete_top1=int(bool(sources) and not obsolete.isdisjoint(sources[0])),
+                         obsolete_topk=int(any(not obsolete.isdisjoint(src) for src in sources)),
                          foreign=sum(r["project"] != case["project"] for r in rows),
                          duplicates=len(rows) - len({r["id"] for r in rows}))
                 totals.update(m)
                 groups.setdefault(case["group"], Counter()).update(m)
         finally:
             gc.collect()  # Also permits replaying older versions on Windows.
-    return {"top_k": top_k, "events": source_events, "promoted_events": len(promoted), "totals": dict(totals),
+    return {"top_k": top_k, "events": source_events,
+            "promoted_events": sum(len(sources) for sources in promoted.values()), "totals": dict(totals),
             "groups": {name: dict(counts) for name, counts in groups.items()}}
 
 
