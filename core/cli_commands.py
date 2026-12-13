@@ -1,9 +1,11 @@
 from __future__ import annotations
 import argparse
+import contextlib
 import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Iterator
 
 from .compiler import ViewCompiler
 from .config import MemoryConfig
@@ -12,15 +14,35 @@ from .store import MemoryStore
 from .tombstone import TombstoneLedger
 
 
+@contextlib.contextmanager
+def _sync_exclusive_lock(data_dir: Path) -> Iterator[None]:
+    """Serialize maintenance/export against concurrent remote snapshot pulls on POSIX."""
+    try:
+        import fcntl  # type: ignore
+    except ImportError:
+        yield
+        return
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / ".sync.lock"
+    with lock_path.open("a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _cmd_maintain(args: argparse.Namespace) -> int:
     cfg = MemoryConfig.load(args.config)
     store = MemoryStore(cfg)
-    receipt = Maintainer(store).run(dry_run=args.dry_run, force=args.force)
+    with _sync_exclusive_lock(cfg.data_dir):
+        receipt = Maintainer(store).run(dry_run=args.dry_run, force=args.force)
 
-    exported: dict[str, str] = {}
-    if not receipt.dry_run and not args.no_export:
-        written = ViewCompiler(store).compile_all()
-        exported = {k: str(v) for k, v in written.items()}
+        exported: dict[str, str] = {}
+        if not receipt.dry_run and not args.no_export:
+            written = ViewCompiler(store).compile_all()
+            exported = {k: str(v) for k, v in written.items()}
 
     payload = {"receipt": asdict(receipt), "exported_views": exported}
     if args.json:
@@ -45,7 +67,8 @@ def _cmd_maintain(args: argparse.Namespace) -> int:
 def _cmd_export(args: argparse.Namespace) -> int:
     cfg = MemoryConfig.load(args.config)
     store = MemoryStore(cfg)
-    written = ViewCompiler(store).compile_all()
+    with _sync_exclusive_lock(cfg.data_dir):
+        written = ViewCompiler(store).compile_all()
     if args.json:
         print(json.dumps({k: str(v) for k, v in written.items()}, ensure_ascii=False, indent=2))
     else:

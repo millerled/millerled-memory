@@ -13,6 +13,7 @@ from memory_mcp_v2 import build_http_app, create_server_v2
 
 
 def _write_test_cfg(tmp_path: Path) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         (
@@ -71,6 +72,7 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
         tool_mode="public-gated",
         default_agent="muse",
         trust_proxy=True,
+        allow_unauthenticated=True,
     )
     headers = {
         "Content-Type": "application/json",
@@ -80,12 +82,11 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         assert client.head("/healthz").status_code == 200
-        assert client.get("/healthz").json()["tool_mode"] == "public-gated"
+        assert client.get("/healthz").json() == {"status": "ok"}
         assert client.head("/mcp").status_code == 200
         plain_get = client.get("/mcp")
         assert plain_get.status_code == 200
-        assert plain_get.json()["status"] == "ok"
-        assert plain_get.json()["service"] == "miller memory.mcp"
+        assert plain_get.json() == {"status": "ok"}
 
         init_resp = client.post(
             "/mcp",
@@ -113,6 +114,15 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
         tool_names = {t["name"] for t in list_resp.json()["result"]["tools"]}
         assert "save_handoff" not in tool_names
         assert {"recall", "propose_memory", "record_lesson", "profile"} <= tool_names
+
+        # public-gated 下 health() 不泄露本地磁盘路径 main_db
+        health_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "health", "arguments": {}}},
+        )
+        assert health_resp.status_code == 200
+        assert "main_db" not in health_resp.json()["result"]["structuredContent"]
 
         # Muse 写入一条候选记忆后再检索召回
         prop_resp = client.post(
@@ -254,30 +264,35 @@ def test_remote_mcp_bridge_stdio_to_http_end_to_end(tmp_path: Path) -> None:
         th.join(timeout=5)
 
 
-def test_remote_mcp_bridge_offline_fallback_readonly(tmp_path: Path) -> None:
+def test_remote_mcp_bridge_offline_fallback_and_write_queue(tmp_path: Path) -> None:
+    import socket
     import sys
+    import threading
+    import time
+    import uvicorn
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
     from core.config import MemoryConfig
     from core.maintainer import Maintainer
     from core.store import MemoryStore
     from core.write_gate import WriteGate
+    from sync_vps_memory import open_local_queue_store, push_local_sessions
 
-    cfg = _write_test_cfg(tmp_path)
-    store = MemoryStore(MemoryConfig.load(cfg))
-    WriteGate(store).propose(
+    cfg_local = _write_test_cfg(tmp_path / "local")
+    store_local = MemoryStore(MemoryConfig.load(cfg_local))
+    WriteGate(store_local).propose(
         kind="decision",
         entity="backup",
         project="OfflineFallback",
-        content="云端断网时允许降级读取本地同步备份镜像，同时禁止写入防止分叉。",
+        content="云端断网时允许降级读取本地同步备份镜像，同时把新提案写进本地重放队列。",
         source_agent="codex",
         session_id="s-off",
         explicit_user_intent=True,
         confidence=0.92,
     )
-    assert Maintainer(store).run().promoted_count == 1
+    assert Maintainer(store_local).run().promoted_count == 1
 
-    async def _exercise() -> None:
+    async def _exercise_offline() -> None:
         params = StdioServerParameters(
             command=sys.executable,
             args=[
@@ -289,9 +304,9 @@ def test_remote_mcp_bridge_offline_fallback_readonly(tmp_path: Path) -> None:
                 "--default-agent",
                 "antigravity",
                 "--timeout",
-                "0.5",
+                "0.3",
                 "--fallback-config",
-                str(cfg),
+                str(cfg_local),
             ],
         )
         async with stdio_client(params) as (reader, writer):
@@ -302,12 +317,230 @@ def test_remote_mcp_bridge_offline_fallback_readonly(tmp_path: Path) -> None:
                 assert rec.structured_content["offline_fallback"] is True
                 assert any("OfflineFallback" in it["project"] for it in rec.structured_content["items"])
 
-                bad_write = await session.call_tool(
+                q_prop = await session.call_tool(
                     "propose_memory",
-                    {"kind": "decision", "content": "离线时不允许写入本地以防分叉"},
+                    {
+                        "kind": "decision",
+                        "content": "离线状态下先落盘进 local-ingest 队列等待联网上云。",
+                        "project": "OfflineQueue",
+                        "explicit_user_intent": True,
+                        "confidence": 0.91,
+                    },
                 )
-                assert bad_write.is_error
+                assert not q_prop.is_error
+                assert q_prop.structured_content["queued_offline"] is True
 
-    asyncio.run(_exercise())
+                q_lesson = await session.call_tool(
+                    "record_lesson",
+                    {
+                        "trigger": "离线时遇到端口冲突",
+                        "root_cause": "旧隧道残留占用了 38133 端口",
+                        "fix_steps": ["停止旧计划任务后再启动服务"],
+                        "error_signatures": ["Address already in use"],
+                        "project": "OfflineQueue",
+                    },
+                )
+                assert not q_lesson.is_error
+                assert q_lesson.structured_content["queued_offline"] is True
+
+                q_ack = await session.call_tool(
+                    "ack_memory",
+                    {"record_ids": ["rec_demo_1"], "outcome": "used"},
+                )
+                assert not q_ack.is_error
+                assert q_ack.structured_content["queued_offline"] is True
+
+                bad_hoff = await session.call_tool(
+                    "save_handoff",
+                    {"project": "OfflineQueue", "content": "离线不允许覆盖交接"},
+                )
+                assert bad_hoff.is_error
+
+    asyncio.run(_exercise_offline())
+
+    # 联网后启动远端服务端，验证离线的 propose / lesson(含 meta_json) / ack 全量回放上云
+    cfg_remote = _write_test_cfg(tmp_path / "remote")
+    remote_app = build_http_app(
+        cfg_remote,
+        tool_mode="full",
+        default_agent="unknown-agent",
+        trust_proxy=True,
+        bearer_token="sync-secret",
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    uv_srv = uvicorn.Server(uvicorn.Config(remote_app, host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=uv_srv.run, daemon=True)
+    th.start()
+    try:
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            time.sleep(0.1)
+        assert uv_srv.started
+
+        sync_res = push_local_sessions(
+            MemoryConfig.load(cfg_local),
+            {"url": f"http://127.0.0.1:{port}/mcp", "bearer_token": "sync-secret"},
+            scan_logs=False,
+        )
+        assert sync_res["ok"] is True
+        assert sync_res["pushed"] == 2
+        assert sync_res["acks_pushed"] == 1
+
+        qstore = open_local_queue_store(MemoryConfig.load(cfg_local))
+        with qstore.connect_staging() as qc:
+            assert qc.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
+            assert qc.execute("SELECT COUNT(*) FROM queued_acks").fetchone()[0] == 0
+
+        rstore = MemoryStore(MemoryConfig.load(cfg_remote))
+        with rstore.connect_staging() as rc:
+            rows = [dict(r) for r in rc.execute("SELECT kind, meta_json, source_agent FROM proposals").fetchall()]
+            assert len(rows) == 2
+            lesson_rows = [r for r in rows if r["kind"] == "lesson"]
+            assert len(lesson_rows) == 1 and "Address already in use" in lesson_rows[0]["meta_json"]
+            assert all(r["source_agent"] == "antigravity" for r in rows)
+    finally:
+        uv_srv.should_exit = True
+        th.join(timeout=5)
+
+
+def test_auth_guardrail_multitoken_body_limit_ratelimit_and_deadletter(tmp_path: Path) -> None:
+    import json
+    from core.config import MemoryConfig
+    from sync_vps_memory import MAX_QUEUE_RETRIES, _record_queue_outcomes, open_local_queue_store
+
+    cfg = _write_test_cfg(tmp_path)
+
+    # 1) 防裸奔护栏：外部暴露未配 Token 且未传 allow_unauthenticated 时拒绝启动
+    with pytest.raises(ValueError, match="Refusing to start external/proxied"):
+        build_http_app(cfg, trust_proxy=True)
+
+    # 2) 多 Token 分权：只读 Token vs 全权限 Token + 独立归因
+    tokens_file = tmp_path / "tokens.yaml"
+    tokens_file.write_text(
+        (
+            "tokens:\n"
+            "  tok_ro:\n"
+            "    agent: viewer-agent\n"
+            "    tool_mode: read-only\n"
+            "  tok_admin:\n"
+            "    agent: owner-agent\n"
+            "    tool_mode: full\n"
+        ),
+        encoding="utf-8",
+    )
+    app = build_http_app(
+        cfg,
+        tool_mode="public-gated",
+        trust_proxy=True,
+        tokens_file=tokens_file,
+        max_body_bytes=4096,
+        rate_limit_rpm=20,
+        write_limit_rpm=2,
+    )
+    base_h = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    with TestClient(app) as client:
+        ro_list = client.post(
+            "/mcp",
+            headers={**base_h, "Authorization": "Bearer tok_ro"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert ro_list.status_code == 200
+        ro_names = {t["name"] for t in ro_list.json()["result"]["tools"]}
+        assert ro_names == {"health", "recall", "person_graph", "search_sources", "profile"}
+
+        adm_list = client.post(
+            "/mcp",
+            headers={**base_h, "Authorization": "Bearer tok_admin"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert adm_list.status_code == 200
+        adm_names = {t["name"] for t in adm_list.json()["result"]["tools"]}
+        assert "save_handoff" in adm_names
+
+        # 包体超限拦截 413
+        oversized = client.post(
+            "/mcp",
+            headers={**base_h, "Authorization": "Bearer tok_admin"},
+            content=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "x" * 5000}}}),
+        )
+        assert oversized.status_code == 413
+
+        # 写限流拦截 429（第3次写入超 write_limit_rpm=2，但同 Token 读仍放行）
+        for idx in range(2):
+            ok_w = client.post(
+                "/mcp",
+                headers={**base_h, "Authorization": "Bearer tok_admin"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 10 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "propose_memory",
+                        "arguments": {"kind": "preference", "content": f"测试限流写入记录编号 {idx} 内容足够长。", "explicit_user_intent": True},
+                    },
+                },
+            )
+            assert ok_w.status_code == 200
+            assert ok_w.json()["result"]["structuredContent"]["accepted"] is True
+
+        blocked_w = client.post(
+            "/mcp",
+            headers={**base_h, "Authorization": "Bearer tok_admin"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_memory",
+                    "arguments": {"kind": "preference", "content": "第三次写入触发速率限制验证。", "explicit_user_intent": True},
+                },
+            },
+        )
+        assert blocked_w.status_code == 429
+
+        still_ok_r = client.post(
+            "/mcp",
+            headers={**base_h, "Authorization": "Bearer tok_admin"},
+            json={"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "health", "arguments": {}}},
+        )
+        assert still_ok_r.status_code == 200
+        assert still_ok_r.json()["result"]["structuredContent"]["default_agent"] == "owner-agent"
+
+    # 3) 毒丸死信隔离：失败达到 MAX_QUEUE_RETRIES 后移入 dead_letters 并释放队列
+    q_cfg = MemoryConfig.load(cfg)
+    qstore = open_local_queue_store(q_cfg)
+    with qstore.connect_staging() as qc:
+        qc.execute(
+            """
+            INSERT INTO proposals
+            (id, content_hash, kind, entity, content, tokens, evidence_quote, source_agent,
+             session_id, confidence, route_tier, mention_count, distinct_agents, created_at, expires_at, project, slot_key, meta_json, retry_count, last_error)
+            VALUES ('prop_poison', 'h1', 'decision', '', 'bad payload', 'bad', '', 'codex', 's1', 0.8, 'T2_STAGING', 1, '["codex"]', '2026-12-13T00:00:00Z', NULL, '', '', '', 0, '')
+            """
+        )
+        qc.commit()
+    for _ in range(MAX_QUEUE_RETRIES):
+        _record_queue_outcomes(
+            qstore,
+            {
+                "pushed_prop_ids": [],
+                "failed_props": [("prop_poison", "HTTP 400 validation error")],
+                "pushed_ack_ids": [],
+                "failed_acks": [],
+                "transient_error": None,
+            },
+        )
+    with qstore.connect_staging() as qc:
+        assert qc.execute("SELECT COUNT(*) FROM proposals WHERE id = 'prop_poison'").fetchone()[0] == 0
+        dl = qc.execute("SELECT retry_count, last_error FROM dead_letters WHERE id = 'prop_poison'").fetchone()
+        assert dl is not None and dl["retry_count"] == MAX_QUEUE_RETRIES
+
 
 

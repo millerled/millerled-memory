@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
+import contextvars
+import hashlib
 import hmac
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import yaml
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
@@ -20,6 +26,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from core import __version__
 from core.compiler import ViewCompiler
 from core.config import MemoryConfig
 from core.retrieval import Retriever
@@ -34,6 +41,18 @@ VALID_KINDS = Literal[
     "workflow", "preference", "event", "relation", "status", "lesson",
 ]
 TOOL_MODES = ("full", "public-gated", "read-only")
+_WRITE_TOOL_NAMES = frozenset({"propose_memory", "record_lesson", "ack_memory", "save_handoff"})
+_AUTH_AGENT_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "millerled_auth_agent", default=None
+)
+
+
+def _resolve_effective_agent(passed: str, fallback: str) -> str:
+    override = _AUTH_AGENT_OVERRIDE.get()
+    val = (passed or "").strip()
+    if override and (not val or val == fallback or val == "unknown-agent"):
+        return override
+    return val or override or fallback
 
 SERVER_INSTRUCTIONS = (
     "personal-memory / miller memory.mcp (v2) 是彻底解耦 Hermes、跨 Agent 共享的个人证据化记忆内核（云端 VPS 7x24 主库）。"
@@ -83,15 +102,7 @@ def create_server_v2(
 
     @server.custom_route("/healthz", methods=["GET", "HEAD"])
     async def healthz(_request: Request) -> Response:
-        return JSONResponse(
-            {
-                "status": "ok",
-                "service": srv_name,
-                "version": "2.4.2",
-                "tool_mode": tool_mode,
-                "default_agent": agent_default,
-            }
-        )
+        return JSONResponse({"status": "ok"})
 
     @server.tool(annotations=ReadOnly, structured_output=True)
     def health() -> dict[str, Any]:
@@ -107,12 +118,11 @@ def create_server_v2(
             pending = sconn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0]
             handoffs_stg = sconn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
             handoffs = max(handoffs_stg, handoffs_legacy)
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "service": srv_name,
-            "version": "2.4.2",
+            "version": __version__,
             "tool_mode": tool_mode,
-            "default_agent": agent_default,
             "legacy_hermes_enabled": cfg.legacy_hermes_enabled,
             "vector_enabled": cfg.vector_enabled,
             "vector_available": retriever.embedder.available,
@@ -123,8 +133,11 @@ def create_server_v2(
             "entities": entities,
             "aliases": aliases,
             "pending_proposals": pending,
-            "main_db": str(cfg.main_db),
         }
+        if tool_mode == "full":
+            payload["default_agent"] = _AUTH_AGENT_OVERRIDE.get() or agent_default
+            payload["main_db"] = str(cfg.main_db)
+        return payload
 
     @server.tool(annotations=ReadOnly, structured_output=True)
     def recall(
@@ -138,10 +151,11 @@ def create_server_v2(
     ) -> dict[str, Any]:
         """从只读主库与 T1 即时暂存区联合检索个人记忆（FTS5 + 可选本地向量 RRF；遇报错查询自动优先提权 lesson 避坑记忆），并自动记录 recalled 信号。"""
         capped_k = max(1, min(int(top_k), 20))
+        eff_agent = _resolve_effective_agent(agent_id, agent_default)
         items = retriever.recall(
             query,
             project=project,
-            agent_id=agent_id,
+            agent_id=eff_agent,
             session_id=session_id,
             top_k=capped_k,
             include_warm=include_warm,
@@ -192,7 +206,7 @@ def create_server_v2(
             return write_gate.propose(
                 kind=kind,
                 content=content,
-                source_agent=source_agent,
+                source_agent=_resolve_effective_agent(source_agent, agent_default),
                 session_id=session_id,
                 entity=entity,
                 evidence_quote=evidence_quote,
@@ -230,7 +244,7 @@ def create_server_v2(
                 entity=entity,
                 slot_key=slot_key,
                 evidence_quote=evidence_quote,
-                source_agent=source_agent,
+                source_agent=_resolve_effective_agent(source_agent, agent_default),
                 session_id=session_id,
                 confidence=max(0.0, min(1.0, float(confidence))),
                 explicit_user_intent=True,
@@ -251,6 +265,7 @@ def create_server_v2(
         ) -> dict[str, Any]:
             """上报记忆采纳（used -> +1.0 刷新保鲜）或纠错（wrong -> -2.0）信号至独立 usage.sqlite（按会话去重）。"""
             signal = "confirmed_used" if outcome == "used" else "negative_signal"
+            eff_agent = _resolve_effective_agent(agent_id, agent_default)
             now = datetime.now(timezone.utc).isoformat()
             cleaned_ids = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
             recorded = 0
@@ -263,7 +278,7 @@ def create_server_v2(
                             (ts, session_id, agent_id, record_id, signal, rank, score)
                             VALUES (?, ?, ?, ?, ?, 0, 0.0)
                             """,
-                            (now, session_id, agent_id, rid, signal),
+                            (now, session_id, eff_agent, rid, signal),
                         )
                         recorded += cur.rowcount
             return {
@@ -355,27 +370,177 @@ def create_server_v2(
     return server
 
 
+class _SlidingRateLimiter:
+    """In-memory per-key 60s sliding-window rate limiter."""
+
+    def __init__(self, *, max_requests: int, window_seconds: float = 60.0) -> None:
+        self.max_requests = max(0, int(max_requests))
+        self.window_seconds = float(window_seconds)
+        self._hits: dict[str, collections.deque[float]] = {}
+
+    def allow(self, key: str) -> bool:
+        if self.max_requests <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        dq = self._hits.get(key)
+        if dq is None:
+            dq = collections.deque()
+            self._hits[key] = dq
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= self.max_requests:
+            return False
+        dq.append(now)
+        return True
+
+
+def parse_token_policies(
+    *,
+    bearer_token: str | None = None,
+    tokens_file: str | Path | None = None,
+    default_mode: str = "public-gated",
+    default_agent: str = "unknown-agent",
+) -> dict[str, dict[str, str]]:
+    """Load token -> {agent, tool_mode} policies from tokens_file and/or static bearer_token."""
+    policies: dict[str, dict[str, str]] = {}
+
+    def _add(tok: str, agent: str, mode: str) -> None:
+        t = (tok or "").strip()
+        if not t:
+            return
+        m = (mode or default_mode).strip()
+        if m not in TOOL_MODES:
+            raise ValueError(f"Unsupported token tool_mode={m!r}; expected one of {TOOL_MODES}")
+        a = (agent or default_agent).strip() or default_agent
+        policies[t] = {"agent": a, "tool_mode": m}
+
+    if tokens_file:
+        tf_path = Path(tokens_file).expanduser()
+        raw_text = tf_path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(raw_text)
+        if isinstance(loaded, dict) and "tokens" in loaded and isinstance(loaded["tokens"], (list, dict)):
+            loaded = loaded["tokens"]
+        if isinstance(loaded, dict):
+            for tok, spec in loaded.items():
+                if isinstance(spec, str):
+                    _add(str(tok), spec, default_mode)
+                elif isinstance(spec, dict):
+                    _add(
+                        str(tok),
+                        str(spec.get("agent") or default_agent),
+                        str(spec.get("tool_mode") or default_mode),
+                    )
+        elif isinstance(loaded, list):
+            for item in loaded:
+                if isinstance(item, dict) and item.get("token"):
+                    _add(
+                        str(item["token"]),
+                        str(item.get("agent") or default_agent),
+                        str(item.get("tool_mode") or default_mode),
+                    )
+        elif loaded is not None:
+            raise ValueError(f"Invalid tokens file format: {tf_path}")
+
+    if bearer_token and bearer_token.strip():
+        _add(bearer_token.strip(), default_agent, default_mode)
+
+    return policies
+
+
 class _PublicMCPASGIWrapper:
-    """ASGI wrapper adding HEAD/plain-GET MCP readiness compatibility and optional Bearer auth."""
+    """ASGI wrapper with HEAD/plain-GET readiness, multi-token auth, body cap, and rate limiting."""
 
     def __init__(
         self,
-        app: Any,
+        apps_by_mode: dict[str, Any],
         *,
+        default_mode: str = "public-gated",
         http_path: str = "/mcp",
-        tool_mode: str = "full",
-        service_name: str = "miller memory.mcp",
-        bearer_token: str | None = None,
+        token_policies: dict[str, dict[str, str]] | None = None,
+        max_body_bytes: int = 262_144,
+        rate_limit_rpm: int = 120,
+        write_limit_rpm: int = 30,
+        trust_proxy: bool = False,
     ) -> None:
-        self.app = app
+        self.apps_by_mode = apps_by_mode
+        self.default_mode = default_mode
         self.http_path = http_path
-        self.tool_mode = tool_mode
-        self.service_name = service_name
-        self.bearer_token = (bearer_token or "").strip() or None
+        self.token_policies = dict(token_policies or {})
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+        self.trust_proxy = bool(trust_proxy)
+        self._general_limiter = _SlidingRateLimiter(max_requests=rate_limit_rpm)
+        self._write_limiter = _SlidingRateLimiter(max_requests=write_limit_rpm)
+
+    async def _handle_lifespan(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        async with contextlib.AsyncExitStack() as stack:
+            while True:
+                msg = await receive()
+                mtype = msg.get("type")
+                if mtype == "lifespan.startup":
+                    try:
+                        for sub_app in self.apps_by_mode.values():
+                            ctx_fn = getattr(getattr(sub_app, "router", None), "lifespan_context", None)
+                            if ctx_fn is not None:
+                                await stack.enter_async_context(ctx_fn(sub_app))
+                    except Exception as exc:
+                        await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                        return
+                    await send({"type": "lifespan.startup.complete"})
+                elif mtype == "lifespan.shutdown":
+                    await stack.aclose()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+
+    def _authenticate(self, raw_headers: dict[bytes, bytes]) -> tuple[str | None, dict[str, str] | None]:
+        auth_val = raw_headers.get(b"authorization", b"").decode("latin-1").strip()
+        parts = auth_val.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None, None
+        candidate = parts[1].strip()
+        matched_tok: str | None = None
+        matched_policy: dict[str, str] | None = None
+        for tok, pol in self.token_policies.items():
+            if hmac.compare_digest(candidate, tok):
+                matched_tok = tok
+                matched_policy = pol
+        return matched_tok, matched_policy
+
+    def _client_key(self, scope: dict[str, Any], raw_headers: dict[bytes, bytes], matched_tok: str | None) -> str:
+        if matched_tok:
+            return "tok:" + hashlib.sha256(matched_tok.encode("utf-8")).hexdigest()[:12]
+        if self.trust_proxy:
+            xff = raw_headers.get(b"x-forwarded-for", b"").decode("latin-1").strip()
+            if xff:
+                return "ip:" + xff.split(",")[0].strip()
+        client = scope.get("client")
+        return "ip:" + (str(client[0]) if client else "unknown")
+
+    @staticmethod
+    def _is_write_rpc(body_bytes: bytes) -> bool:
+        if not body_bytes:
+            return False
+        try:
+            obj = json.loads(body_bytes)
+        except Exception:
+            return False
+        items = obj if isinstance(obj, list) else [obj]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("method") == "tools/call":
+                params = item.get("params") or {}
+                if isinstance(params, dict) and params.get("name") in _WRITE_TOOL_NAMES:
+                    return True
+        return False
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
+        stype = scope.get("type")
+        if stype == "lifespan":
+            await self._handle_lifespan(scope, receive, send)
+            return
+        if stype != "http":
+            await self.apps_by_mode[self.default_mode](scope, receive, send)
             return
 
         path = scope.get("path", "")
@@ -386,15 +551,7 @@ class _PublicMCPASGIWrapper:
         if path == self.http_path and (
             method == "HEAD" or (method == "GET" and "text/event-stream" not in accept)
         ):
-            payload = json.dumps(
-                {
-                    "status": "ok",
-                    "service": self.service_name,
-                    "version": "2.4.2",
-                    "tool_mode": self.tool_mode,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
+            payload = b'{"status": "ok"}'
             resp = Response(
                 content=b"" if method == "HEAD" else payload,
                 status_code=200,
@@ -404,15 +561,11 @@ class _PublicMCPASGIWrapper:
             await resp(scope, receive, send)
             return
 
-        if self.bearer_token and path != "/healthz":
-            auth_val = raw_headers.get(b"authorization", b"").decode("latin-1").strip()
-            parts = auth_val.split(" ", 1)
-            authorized = (
-                len(parts) == 2
-                and parts[0].lower() == "bearer"
-                and hmac.compare_digest(parts[1].strip(), self.bearer_token)
-            )
-            if not authorized:
+        matched_tok: str | None = None
+        policy: dict[str, str] | None = None
+        if self.token_policies and path != "/healthz":
+            matched_tok, policy = self._authenticate(raw_headers)
+            if policy is None:
                 resp = JSONResponse(
                     {"error": "unauthorized"},
                     status_code=401,
@@ -421,7 +574,76 @@ class _PublicMCPASGIWrapper:
                 await resp(scope, receive, send)
                 return
 
-        await self.app(scope, receive, send)
+        if path != "/healthz":
+            cl_raw = raw_headers.get(b"content-length", b"").decode("latin-1").strip()
+            if cl_raw:
+                try:
+                    if int(cl_raw) > self.max_body_bytes:
+                        resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
+                        await resp(scope, receive, send)
+                        return
+                except ValueError:
+                    pass
+
+            chunks: list[bytes] = []
+            total_bytes = 0
+            while True:
+                msg = await receive()
+                mtype = msg.get("type")
+                if mtype == "http.disconnect":
+                    break
+                chunk = msg.get("body", b"")
+                if chunk:
+                    total_bytes += len(chunk)
+                    if total_bytes > self.max_body_bytes:
+                        resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
+                        await resp(scope, receive, send)
+                        return
+                    chunks.append(chunk)
+                if not msg.get("more_body", False):
+                    break
+            body_bytes = b"".join(chunks)
+
+            ckey = self._client_key(scope, raw_headers, matched_tok)
+            if not self._general_limiter.allow(ckey):
+                resp = JSONResponse(
+                    {"error": "rate_limited"},
+                    status_code=429,
+                    headers={"Retry-After": "5"},
+                )
+                await resp(scope, receive, send)
+                return
+            if method == "POST" and self._is_write_rpc(body_bytes):
+                if not self._write_limiter.allow(ckey):
+                    resp = JSONResponse(
+                        {"error": "write_rate_limited"},
+                        status_code=429,
+                        headers={"Retry-After": "5"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            sent = False
+
+            async def _replay_receive() -> dict[str, Any]:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            down_receive = _replay_receive
+        else:
+            down_receive = receive
+
+        target_mode = policy["tool_mode"] if policy else self.default_mode
+        target_agent = policy["agent"] if policy else None
+        sub_app = self.apps_by_mode[target_mode]
+        ctx_tok = _AUTH_AGENT_OVERRIDE.set(target_agent)
+        try:
+            await sub_app(scope, down_receive, send)
+        finally:
+            _AUTH_AGENT_OVERRIDE.reset(ctx_tok)
 
 
 def build_http_app(
@@ -438,15 +660,28 @@ def build_http_app(
     trust_proxy: bool = False,
     allowed_hosts: list[str] | None = None,
     bearer_token: str | None = None,
+    tokens_file: str | Path | None = None,
+    allow_unauthenticated: bool = False,
+    max_body_bytes: int = 262_144,
+    rate_limit_rpm: int = 120,
+    write_limit_rpm: int = 30,
 ) -> Any:
-    """Build the ASGI HTTP app for StreamableHTTP or SSE deployment behind a reverse proxy or localhost."""
+    """Build the ASGI HTTP app with auth guardrail, multi-token scoping, body cap, and rate limits."""
     srv_name = (server_name or "miller memory.mcp").strip() or "miller memory.mcp"
-    server = create_server_v2(
-        cfg_path,
-        tool_mode=tool_mode,
+    policies = parse_token_policies(
+        bearer_token=bearer_token,
+        tokens_file=tokens_file,
+        default_mode=tool_mode,
         default_agent=default_agent,
-        server_name=srv_name,
     )
+    is_external = trust_proxy or host not in ("127.0.0.1", "localhost", "::1")
+    if is_external and not policies and not allow_unauthenticated:
+        raise ValueError(
+            "Refusing to start external/proxied HTTP MCP server without --bearer-token or --tokens-file; "
+            "pass --allow-unauthenticated explicitly if intentionally using an unguessable URL without Bearer auth."
+        )
+
+    needed_modes = sorted({tool_mode, *(p["tool_mode"] for p in policies.values())})
     extra_hosts = [h.strip() for h in (allowed_hosts or []) if h and h.strip()]
     if trust_proxy:
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
@@ -457,27 +692,38 @@ def build_http_app(
             allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
         )
 
-    if transport == "sse":
-        starlette_app = server.sse_app(
-            sse_path=http_path,
-            transport_security=security,
-            host=host,
+    apps_by_mode: dict[str, Any] = {}
+    for mode in needed_modes:
+        srv = create_server_v2(
+            cfg_path,
+            tool_mode=mode,  # type: ignore[arg-type]
+            default_agent=default_agent,
+            server_name=srv_name,
         )
-    else:
-        starlette_app = server.streamable_http_app(
-            streamable_http_path=http_path,
-            json_response=json_response,
-            stateless_http=stateless_http,
-            transport_security=security,
-            host=host,
-        )
+        if transport == "sse":
+            apps_by_mode[mode] = srv.sse_app(
+                sse_path=http_path,
+                transport_security=security,
+                host=host,
+            )
+        else:
+            apps_by_mode[mode] = srv.streamable_http_app(
+                streamable_http_path=http_path,
+                json_response=json_response,
+                stateless_http=stateless_http,
+                transport_security=security,
+                host=host,
+            )
 
     return _PublicMCPASGIWrapper(
-        starlette_app,
+        apps_by_mode,
+        default_mode=tool_mode,
         http_path=http_path,
-        tool_mode=tool_mode,
-        service_name=srv_name,
-        bearer_token=bearer_token,
+        token_policies=policies,
+        max_body_bytes=max_body_bytes,
+        rate_limit_rpm=rate_limit_rpm,
+        write_limit_rpm=write_limit_rpm,
+        trust_proxy=trust_proxy,
     )
 
 
@@ -527,6 +773,19 @@ def main() -> None:
         default=None,
         help="Optional static Bearer token required on MCP endpoint (or set MILLERLED_MCP_BEARER_TOKEN)",
     )
+    parser.add_argument(
+        "--tokens-file",
+        default=None,
+        help="Optional JSON/YAML file mapping multiple scoped Bearer tokens to {agent, tool_mode}",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Explicitly allow unauthenticated HTTP access when behind --trust-proxy or non-loopback host",
+    )
+    parser.add_argument("--max-body-bytes", type=int, default=262_144, help="Max HTTP request body size (default: 262144)")
+    parser.add_argument("--rate-limit-rpm", type=int, default=120, help="Max requests/min per key (0=unlimited)")
+    parser.add_argument("--write-limit-rpm", type=int, default=30, help="Max write tool calls/min per key (0=unlimited)")
     args = parser.parse_args()
 
     resolved_mode: Literal["full", "public-gated", "read-only"] = (
@@ -547,20 +806,30 @@ def main() -> None:
     import uvicorn
 
     token = args.bearer_token or os.environ.get("MILLERLED_MCP_BEARER_TOKEN") or None
-    app = build_http_app(
-        args.config,
-        transport=args.transport,
-        host=args.host,
-        http_path=args.path,
-        tool_mode=resolved_mode,
-        default_agent=args.default_agent,
-        server_name=args.server_name,
-        stateless_http=not args.stateful,
-        json_response=not args.sse_post,
-        trust_proxy=args.trust_proxy,
-        allowed_hosts=args.allowed_host,
-        bearer_token=token,
-    )
+    try:
+        app = build_http_app(
+            args.config,
+            transport=args.transport,
+            host=args.host,
+            http_path=args.path,
+            tool_mode=resolved_mode,
+            default_agent=args.default_agent,
+            server_name=args.server_name,
+            stateless_http=not args.stateful,
+            json_response=not args.sse_post,
+            trust_proxy=args.trust_proxy,
+            allowed_hosts=args.allowed_host,
+            bearer_token=token,
+            tokens_file=args.tokens_file,
+            allow_unauthenticated=args.allow_unauthenticated,
+            max_body_bytes=args.max_body_bytes,
+            rate_limit_rpm=args.rate_limit_rpm,
+            write_limit_rpm=args.write_limit_rpm,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -119,6 +120,7 @@ def create_bridge_server(
 ) -> Server[RemoteMCPClient]:
     """Create a low-level MCP stdio Server proxying all tools to the remote VPS HTTPS MCP."""
     _READ_ONLY_TOOLS = frozenset({"health", "recall", "person_graph", "search_sources", "profile"})
+    _QUEUEABLE_WRITES = frozenset({"propose_memory", "record_lesson", "ack_memory"})
     _local_ro_cache: dict[str, Any] = {}
 
     def _get_local_ro():
@@ -135,6 +137,20 @@ def create_bridge_server(
             )
         return _local_ro_cache["srv"]
 
+    def _get_local_offline_list_srv():
+        if not fallback_config:
+            return None
+        if "list_srv" not in _local_ro_cache:
+            from memory_mcp_v2 import create_server_v2
+
+            _local_ro_cache["list_srv"] = create_server_v2(
+                fallback_config,
+                tool_mode="public-gated",
+                default_agent=default_agent,
+                server_name=server_name,
+            )
+        return _local_ro_cache["list_srv"]
+
     @asynccontextmanager
     async def _lifespan(_server: Server[RemoteMCPClient]):
         async with RemoteMCPClient(url, bearer_token=bearer_token, timeout=timeout) as client:
@@ -146,52 +162,94 @@ def create_bridge_server(
             res = await client.rpc("tools/list", params.model_dump(exclude_none=True) if params else {})
             return types.ListToolsResult.model_validate(res)
         except Exception:
-            local_ro = _get_local_ro()
-            if local_ro is not None:
-                return types.ListToolsResult(tools=await local_ro.list_tools())
-            raise
+            await asyncio.sleep(0.3)
+            try:
+                res = await client.rpc("tools/list", params.model_dump(exclude_none=True) if params else {})
+                return types.ListToolsResult.model_validate(res)
+            except Exception:
+                local_srv = _get_local_offline_list_srv()
+                if local_srv is not None:
+                    return types.ListToolsResult(tools=await local_srv.list_tools())
+                raise
 
     async def _on_call_tool(ctx, params):
         client = ctx.lifespan_context
         patched_args = inject_agent_default(params.name, params.arguments, default_agent)
-        try:
-            res = await client.rpc("tools/call", {"name": params.name, "arguments": patched_args})
-            return types.CallToolResult.model_validate(res)
-        except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
-            is_5xx = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code >= 500
-            if is_5xx and fallback_config:
-                if params.name in _READ_ONLY_TOOLS:
-                    local_ro = _get_local_ro()
-                    if local_ro is not None:
-                        local_res = await local_ro.call_tool(params.name, patched_args)
-                        if isinstance(local_res, types.CallToolResult):
-                            sc = dict(local_res.structured_content or {})
-                            sc["offline_fallback"] = True
-                            note = "[OFFLINE_LOCAL_BACKUP] 云端主库暂不可达，已降级读取本地备份。\n"
-                            blocks = [types.TextContent(type="text", text=note)] + list(local_res.content)
-                            return types.CallToolResult(
-                                content=blocks,
-                                structuredContent=sc if local_res.structured_content is not None else None,
-                                isError=local_res.is_error,
-                            )
+        last_exc: Exception | None = None
+        attempts = 2 if params.name in _READ_ONLY_TOOLS else 1
+
+        for attempt in range(attempts):
+            try:
+                res = await client.rpc("tools/call", {"name": params.name, "arguments": patched_args})
+                return types.CallToolResult.model_validate(res)
+            except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+                is_transient = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code >= 500
+                if is_transient and attempt + 1 < attempts:
+                    await asyncio.sleep(0.3)
+                    continue
+                last_exc = exc
+                break
+            except Exception as exc:
                 return types.CallToolResult(
-                    content=[
-                        types.TextContent(
-                            type="text",
-                            text=f"云端主库暂不可达（{exc}），为避免主库与本地分叉已拒绝写入；仅支持本地备份只读检索。",
-                        )
-                    ],
+                    content=[types.TextContent(type="text", text=f"Remote memory server error: {exc}")],
                     isError=True,
                 )
+
+        assert last_exc is not None
+        is_5xx = not isinstance(last_exc, httpx.HTTPStatusError) or last_exc.response.status_code >= 500
+        if is_5xx and fallback_config:
+            if params.name in _READ_ONLY_TOOLS:
+                local_ro = _get_local_ro()
+                if local_ro is not None:
+                    local_res = await local_ro.call_tool(params.name, patched_args)
+                    if isinstance(local_res, types.CallToolResult):
+                        sc = dict(local_res.structured_content or {})
+                        sc["offline_fallback"] = True
+                        note = "[OFFLINE_LOCAL_BACKUP] 云端主库暂不可达，已降级读取本地备份。\n"
+                        blocks = [types.TextContent(type="text", text=note)] + list(local_res.content)
+                        return types.CallToolResult(
+                            content=blocks,
+                            structuredContent=sc if local_res.structured_content is not None else None,
+                            isError=local_res.is_error,
+                        )
+            elif params.name in _QUEUEABLE_WRITES:
+                from core.config import MemoryConfig
+                from sync_vps_memory import enqueue_offline_ack, enqueue_offline_proposal
+
+                fb_cfg = MemoryConfig.load(fallback_config)
+                if params.name == "propose_memory":
+                    qres = enqueue_offline_proposal(fb_cfg, **patched_args)
+                elif params.name == "record_lesson":
+                    qres = enqueue_offline_proposal(fb_cfg, kind="lesson", **patched_args)
+                else:
+                    qres = enqueue_offline_ack(
+                        fb_cfg,
+                        record_ids=list(patched_args.get("record_ids") or []),
+                        outcome=str(patched_args.get("outcome") or "used"),
+                        agent_id=str(patched_args.get("agent_id") or default_agent),
+                        session_id=str(patched_args.get("session_id") or "default"),
+                    )
+                txt = json.dumps(qres, ensure_ascii=False)
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=f"[QUEUED_OFFLINE] {txt}")],
+                    structuredContent=qres,
+                    isError=False,
+                )
+
             return types.CallToolResult(
-                content=[types.TextContent(type="text", text=f"Remote memory server error: {exc}")],
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=f"云端主库暂不可达（{last_exc}），save_handoff 离线拒绝覆盖以防冲突；请联网后重试。",
+                    )
+                ],
                 isError=True,
             )
-        except Exception as exc:
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=f"Remote memory server error: {exc}")],
-                isError=True,
-            )
+
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Remote memory server error: {last_exc}")],
+            isError=True,
+        )
 
     return Server(
         server_name,
