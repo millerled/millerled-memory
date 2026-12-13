@@ -690,3 +690,73 @@ def test_failed_view_export_retried_on_restart(store, monkeypatch):
     MemoryStore(store.cfg)
     assert "alphatest" not in view.read_text(encoding="utf-8")
     assert len(TombstoneLedger(store).jsonl_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def _graph_fixture(store):
+    with store.connect_main_rw() as db:
+        db.executemany("INSERT INTO entities VALUES (?,?, 'person')",
+                       [("a","Ava"), ("b","Ben"), ("c","Cam"), ("d","Dan"), ("x","Ava"), ("alias","Avie")])
+        db.executemany("INSERT INTO aliases VALUES (?,?, 'test')", [("alias","a"), ("x","a")])
+        for rid, project, entities in [("one","A","ab"), ("two","A","bc"), ("three","A","cd"),
+                                       ("other","B","xb"), ("gone","A","ad")]:
+            db.execute("""INSERT INTO records(id,kind,content,tokens,project,valid_from,created_at,observed_at)
+                          VALUES (?,'event',?,'',?,'2026','2026',?)""", (rid, rid, project, rid))
+            db.executemany("INSERT INTO record_entities VALUES (?,?)", [(rid, eid) for eid in entities])
+        db.execute("UPDATE records SET status='deleted',valid_to='2026' WHERE id='gone'")
+
+
+def test_graph_scope_and_hops(store):
+    _graph_fixture(store)
+    r = Retriever(store)
+    one = r.person_graph("Ava", project="A")
+    assert one["seed_ids"] == ["a"]
+    assert {e["id"] for e in one["entities"]} == {"a", "b", "alias"}
+    assert [v["id"] for v in one["records"]] == ["one"]
+    two = r.person_graph("Avie", project="A", hops=2)
+    assert [v["id"] for v in two["records"]] == ["one", "two"]
+    assert {e["id"] for e in two["entities"]} == {"a", "b", "alias", "c"}
+    assert len(r.person_graph("Avie", project="A", hops=2, limit=1)["records"]) == 1
+    empty = r.person_graph("Ava", project="C")
+    assert not any(empty[k] for k in ("records", "entities", "seed_ids"))
+    assert not r.person_graph("Avie", project="B")["records"]
+    from core.quality import audit
+    assert audit(store.cfg)["people"] == dict(n=6, missing=0, foreign=0, duplicate_queries=0)
+
+
+@pytest.mark.parametrize("term", ["%", "_", "A_a"])
+def test_graph_literal_characters(store, term):
+    _graph_fixture(store)
+    result = Retriever(store).person_graph(term)
+    assert not any(result[k] for k in ("records", "entities", "seed_ids"))
+
+
+def test_source_chunk_boundary_and_grouped_reads(store, monkeypatch):
+    from pathlib import Path
+    vault = store.cfg.obsidian_vault
+    vault.mkdir()
+    source = vault / "note.md"
+    source.write_text("x" * 69997 + "跨块引句" + "z" * 70000, encoding="utf-8")
+    quotes = ["跨块引句", "引句", "不存在", "z" * 70000, "x"]
+    rows = [dict(source_path=str(source), evidence_quote=q) for q in quotes]
+    opened = []
+    original = Path.open
+
+    def tracked(path, *args, **kwargs):
+        opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracked)
+    verify_local(rows, store.cfg)
+    assert [r["source_verified"] for r in rows] == [True, True, False, True, True]
+    assert opened == [source]
+
+
+def test_graph_deleted_only_and_tag_do_not_expand(store):
+    _graph_fixture(store)
+    with store.connect_main_rw() as db:
+        db.execute("UPDATE entities SET type='topic' WHERE id='b'")
+        db.execute("UPDATE records SET status='deleted',valid_to='2026' WHERE id='three'")
+    r = Retriever(store)
+    assert [v["id"] for v in r.person_graph("Avie", project="A", hops=2)["records"]] == ["one"]
+    result = r.person_graph("Dan", project="A")
+    assert not any(result[k] for k in ("records", "seed_ids", "entities"))

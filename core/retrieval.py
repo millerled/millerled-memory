@@ -8,7 +8,7 @@ from contextlib import closing
 import sqlite3
 from threading import RLock
 from datetime import datetime, timezone
-from pathlib import Path
+from .sources import verify_local
 from .embeddings import LocalEmbedder, cosine_similarity
 from .lessons import is_error_like_query, match_error_signatures, parse_lesson_meta
 from .query_rewriter import QueryRewriter
@@ -57,6 +57,23 @@ def _scope(project, kinds, prefix=""):
         clause += f" AND {prefix}kind IN (" + ",".join("?" for _ in kinds) + ")"
         args.extend(sorted(kinds))
     return clause, args
+
+
+def _escape_like(text):
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+_GRAPH_FIELDS = "id,kind,entity,project,title,content,evidence_quote,source_path,observed_at,status,tier"
+
+
+def _literal_rows(conn, text, project, limit, fields):
+    scope, args = _scope(project, ())
+    pattern = "%" + _escape_like(text) + "%"
+    return [dict(r) for r in conn.execute(f"""
+        SELECT {fields} FROM records WHERE valid_to IS NULL AND status='active'
+        AND (content LIKE ? ESCAPE '!' OR evidence_quote LIKE ? ESCAPE '!') {scope}
+        ORDER BY observed_at DESC, rowid LIMIT ?
+    """, (pattern, pattern, *args, limit))]
 
 
 class Retriever:
@@ -321,7 +338,7 @@ class Retriever:
             # Avoid promoting generic single-word topics over better contextual hits.
             prefix = len(phrase) >= 5
             if len(phrase) >= 4:
-                escaped = phrase.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                escaped = _escape_like(phrase)
                 title_clause = "r.title LIKE ? ESCAPE '!'" if prefix else "r.title = ? COLLATE NOCASE"
                 title_param = escaped + "%" if prefix else phrase
                 direct = conn.execute(f"""
@@ -475,76 +492,71 @@ class Retriever:
         if not name:
             return {"person": person, "entities": [], "records": []}
         proj_filter = (project or "").strip()
+        scope, args = _scope(proj_filter, ())
         with closing(self.store.connect_main_ro()) as conn:
-            matched = conn.execute(
-                "SELECT id, label, type FROM entities WHERE type = 'person' AND label = ?",
-                (name,),
-            ).fetchall()
-            if not matched:
-                matched = conn.execute(
-                    "SELECT id, label, type FROM entities WHERE type = 'person' AND label LIKE ?",
-                    (f"%{name}%",),
-                ).fetchall()
+            conn.execute("BEGIN")
+            # Unlinked aliases can identify a visible person. A foreign or retired link cannot bridge scopes.
+            paths = conn.execute(f"""
+                WITH RECURSIVE visible(id) AS (
+                    SELECT DISTINCT entity_id FROM record_entities JOIN records ON record_id=records.id
+                    WHERE valid_to IS NULL AND status='active' {scope}
+                ), eligible(id) AS (
+                    SELECT id FROM visible UNION
+                    SELECT id FROM entities e WHERE NOT EXISTS
+                        (SELECT 1 FROM record_entities WHERE entity_id=e.id)
+                ), edges(src,dst) AS (
+                    SELECT from_id,to_id FROM aliases UNION ALL SELECT to_id,from_id FROM aliases
+                ), walk(seed,id,depth,exact) AS (
+                    SELECT id,id,0,label=? FROM entities WHERE type='person' AND id IN eligible
+                        AND label LIKE ? ESCAPE '!'
+                    UNION
+                    SELECT seed,dst,depth+1,exact FROM walk JOIN edges ON src=walk.id
+                    WHERE depth<2 AND dst IN eligible
+                ), hits AS (SELECT DISTINCT seed,exact FROM walk WHERE id IN visible)
+                SELECT seed,id FROM walk WHERE seed IN
+                    (SELECT seed FROM hits WHERE exact=(SELECT max(exact) FROM hits))
+            """, (*args, name, "%" + _escape_like(name) + "%")).fetchall()
+            seeds = {row[0] for row in paths}
+            expanded = {row[1] for row in paths}
 
-            seed_ids = {r["id"] for r in matched}
-            # 双向别名展开（from_id <-> to_id）
-            expanded = set(seed_ids)
-            for _ in range(2):
-                if not expanded:
-                    break
-                ph = ",".join("?" for _ in expanded)
-                for row in conn.execute(f"SELECT from_id, to_id FROM aliases WHERE from_id IN ({ph}) OR to_id IN ({ph})", [*expanded, *expanded]):
-                    expanded.add(row["from_id"])
-                    expanded.add(row["to_id"])
+            def linked(ids, count):
+                if not ids or count <= 0:
+                    return []
+                marks = ",".join("?" for _ in ids)
+                return [dict(r) for r in conn.execute(f"""
+                    SELECT {_GRAPH_FIELDS} FROM records WHERE valid_to IS NULL AND status='active' {scope}
+                    AND id IN (SELECT record_id FROM record_entities WHERE entity_id IN ({marks}))
+                    ORDER BY observed_at DESC, rowid LIMIT ?
+                """, (*args, *ids, count))]
 
-            # 同名 canonical 实体合并查询
-            if expanded:
-                ph = ",".join("?" for _ in expanded)
-                rec_sql = f"""
-                    SELECT DISTINCT r.id, r.kind, r.entity, r.project, r.title, r.content,
-                           r.evidence_quote, r.source_path, r.observed_at, r.status, r.tier
-                    FROM record_entities re
-                    JOIN records r ON r.id = re.record_id
-                    WHERE re.entity_id IN ({ph}) AND r.valid_to IS NULL AND r.status='active'
-                """
-                params: list = [*expanded]
-                if proj_filter:
-                    rec_sql += " AND r.project = ?"
-                    params.append(proj_filter)
-                rec_sql += " ORDER BY r.observed_at DESC LIMIT ?"
-                params.append(limit)
-                rec_rows = [dict(r) for r in conn.execute(rec_sql, params).fetchall()]
-            else:
-                rec_rows = []
+            def neighbors(rows):
+                if not rows:
+                    return set()
+                marks = ",".join("?" for _ in rows)
+                return {r[0] for r in conn.execute(
+                    f"SELECT DISTINCT entity_id FROM record_entities WHERE record_id IN ({marks})",
+                    [r["id"] for r in rows])}
 
-            # 若暂无 record_entities 关联，回退到文本精确包含人名
-            if not rec_rows:
-                fsql = """
-                    SELECT id, kind, entity, project, title, content, evidence_quote,
-                           source_path, observed_at, status, tier
-                    FROM records
-                    WHERE valid_to IS NULL AND status='active' AND (content LIKE ? OR evidence_quote LIKE ?)
-                """
-                fparams: list = [f"%{name}%", f"%{name}%"]
-                if proj_filter:
-                    fsql += " AND project = ?"
-                    fparams.append(proj_filter)
-                fsql += " ORDER BY observed_at DESC LIMIT ?"
-                fparams.append(limit)
-                rec_rows = [dict(r) for r in conn.execute(fsql, fparams).fetchall()]
+            def entities_for(keys):
+                if not keys:
+                    return []
+                marks = ",".join("?" for _ in keys)
+                return [dict(r) for r in conn.execute(
+                    f"SELECT id,label,type FROM entities WHERE id IN ({marks}) ORDER BY id", tuple(keys))]
 
-            # 1-hop / 2-hop 相邻人物实体
-            ent_ids = set(expanded)
-            if rec_rows and hops >= 1:
-                rph = ",".join("?" for _ in rec_rows)
-                for row in conn.execute(f"SELECT DISTINCT entity_id FROM record_entities WHERE record_id IN ({rph})", [r["id"] for r in rec_rows]):
-                    ent_ids.add(row["entity_id"])
-            entities = []
-            if ent_ids:
-                eph = ",".join("?" for _ in ent_ids)
-                entities = [dict(r) for r in conn.execute(f"SELECT id, label, type FROM entities WHERE id IN ({eph})", list(ent_ids)).fetchall()]
-
-        return {"person": name, "seed_ids": sorted(seed_ids), "entities": entities, "records": rec_rows}
+            records = linked(expanded, limit) or _literal_rows(conn, name, proj_filter, limit, _GRAPH_FIELDS)
+            ids = set(expanded)
+            if hops >= 1:
+                ids.update(neighbors(records))
+            if hops >= 2 and len(records) < limit:
+                # Only people can form the second hop. Shared generic tags are not relationships.
+                people = {r["id"] for r in entities_for(ids - expanded) if r["type"] == "person"}
+                seen = {r["id"] for r in records}
+                extra = [r for r in linked(people, limit) if r["id"] not in seen][:limit-len(records)]
+                records.extend(extra)
+                ids.update(neighbors(extra))
+            entities = entities_for(ids)
+        return {"person": name, "seed_ids": sorted(seeds), "entities": entities, "records": records}
 
     def search_sources(
         self,
@@ -558,41 +570,19 @@ class Retriever:
         if not q:
             return {"query": q, "search_mode": search_mode, "matches": []}
         proj_filter = (project or "").strip()
-        matches: list[dict] = []
 
-        with closing(self.store.connect_main_ro()) as conn:
-            if search_mode == "literal":
-                sql = """
-                    SELECT id, kind, project, title, content, evidence_quote, source_path,
-                           evidence_start, evidence_end, observed_at, status
-                    FROM records
-                    WHERE valid_to IS NULL AND status='active' AND (evidence_quote LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')
-                """
-                literal = q.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-                params: list = [f"%{literal}%", f"%{literal}%"]
-                if proj_filter:
-                    sql += " AND project = ?"
-                    params.append(proj_filter)
-                sql += " ORDER BY observed_at DESC LIMIT ?"
-                params.append(limit)
-                rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-            else:
-                rows = self._recall_single(q, project=proj_filter, top_k=limit, include_warm=True)
+        if search_mode == "literal":
+            with closing(self.store.connect_main_ro()) as conn:
+                rows = _literal_rows(conn, q, proj_filter, limit,
+                                     "id,kind,project,title,content,evidence_quote,source_path,"
+                                     "evidence_start,evidence_end,observed_at,status")
+        else:
+            rows = self._recall_single(q, project=proj_filter, top_k=limit, include_warm=True)
 
-        for r in rows:
-            sp = r.get("source_path") or ""
-            quote = r.get("evidence_quote") or ""
-            fresh: bool | None = None
-            if sp and quote:
-                p = Path(sp)
-                if p.is_file():
-                    try:
-                        txt = p.read_text(encoding="utf-8", errors="ignore")
-                        fresh = quote in txt
-                    except Exception:
-                        fresh = None
-            matches.append({**r, "source_verified": fresh})
-        return {"query": q, "search_mode": search_mode, "count": len(matches), "matches": matches}
+        for row in rows:
+            row["source_verified"] = None
+        verify_local(rows, self.store.cfg, stored_paths=True)
+        return {"query": q, "search_mode": search_mode, "count": len(rows), "matches": rows}
 
     def _log_usage(self, items: list[dict], *, agent_id: str, session_id: str) -> None:
         if not items:

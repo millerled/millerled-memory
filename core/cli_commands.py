@@ -239,7 +239,7 @@ def _cmd_audit(args):
     from .quality import audit
     result = audit(MemoryConfig.load(args.config), args.cases)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return int(any(result[k]["foreign"] or result[k]["duplicate_queries"] for k in ("title", "prefix", "cases") if k in result))
+    return int(any(result[k]["foreign"] or result[k]["duplicate_queries"] for k in ("title", "prefix", "people", "cases") if k in result))
 
 
 def _cmd_quality(args):
@@ -254,7 +254,7 @@ def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
     recovery.add_argument("destination", type=Path)
     recovery.set_defaults(func=_cmd_restore)
 
-    audit = subparsers.add_parser("audit", help="只读核验本地原文与热温层标题检索，仅输出汇总")
+    audit = subparsers.add_parser("audit", help="只读核验本地原文、人物图谱与热温层标题检索，仅输出汇总")
     audit.add_argument("--config", required=True)
     audit.add_argument("--cases", type=Path, help="JSONL query/project/expected_ids")
     audit.set_defaults(func=_cmd_audit)

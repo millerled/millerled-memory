@@ -84,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_live_title ON records(title COLLATE NOCASE)
 WHERE valid_to IS NULL AND status='active';
 CREATE INDEX IF NOT EXISTS idx_live_entity ON records(entity, freshness_score DESC)
 WHERE valid_to IS NULL AND status='active';
+CREATE INDEX IF NOT EXISTS idx_entity_records ON record_entities(entity_id, record_id);
 CREATE INDEX IF NOT EXISTS idx_entities_label ON entities(label);
 CREATE INDEX IF NOT EXISTS idx_aliases_to ON aliases(to_id);
 """

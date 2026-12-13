@@ -5,10 +5,13 @@ import sqlite3
 from contextlib import closing
 
 
-def verify_local(matches, cfg):
+def verify_local(matches, cfg, *, stored_paths=False):
     roots = [Path.home() / ".codex" / "sessions", Path.home() / ".claude" / "projects"]
     if cfg.obsidian_vault:
         roots.append(cfg.obsidian_vault)
+    if stored_paths:
+        # Local records can also point to notes beside the database. Never extend bridge roots.
+        roots.append(cfg.data_dir.parent)
     sessions = {}
     queue = cfg.data_dir / "local-ingest" / "staging.sqlite"
     if queue.is_file() and any(str(r.get("source_path")).startswith("session://") for r in matches):
@@ -34,20 +37,15 @@ def verify_local(matches, cfg):
             path = path.resolve(strict=True)
             if not any(path.is_relative_to(root.resolve()) for root in roots):
                 continue
-            if path.suffix.lower() not in {".md", ".jsonl", ".txt"}:
+            if not path.is_file() or path.suffix.lower() not in {".md", ".jsonl", ".txt"}:
                 continue
             with path.open(encoding="utf-8", errors="replace") as stream:
-                if path.suffix.lower() == ".jsonl":
-                    _verify_session(stream, rows)
-                else:
-                    text = stream.read()
-                    for row in rows:
-                        row["source_verified"] = row["evidence_quote"] in text
-        except (OSError, ValueError):
+                _verify_stream(stream, rows, session=path.suffix.lower() == ".jsonl")
+        except (OSError, ValueError, RuntimeError):
             continue
 
 
-def _verify_session(stream, rows):
+def _verify_stream(stream, rows, *, session):
     pending = {}
     for row in rows:
         pending.setdefault(row["evidence_quote"], []).append(row)
@@ -59,9 +57,18 @@ def _verify_session(stream, rows):
                     row["source_verified"] = True
         return not pending
 
-    for line in stream:
-        if line.strip() and (match(line) or match(json.dumps(json.loads(line), ensure_ascii=False))):
-            return
+    if session:
+        for line in stream:
+            if line.strip() and (match(line) or match(json.dumps(json.loads(line), ensure_ascii=False))):
+                return
+    else:
+        overlap = max(map(len, pending)) - 1
+        tail = ""
+        while chunk := stream.read(max(65536, overlap)):
+            text = tail + chunk
+            if match(text):
+                return
+            tail = text[-overlap:] if overlap else ""
     for group in pending.values():
         for row in group:
             row["source_verified"] = False

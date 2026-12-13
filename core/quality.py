@@ -66,6 +66,20 @@ def audit(cfg, cases=None):
             (title[:size], row["project"], {row["id"]})
             for row in rows if row["tier"] in ("hot", "warm") and (title := (row["title"] or "").strip())
         ))
+    with closing(store.connect_main_ro()) as db:
+        people = db.execute("""
+            SELECT DISTINCT e.label,r.project FROM entities e
+            JOIN record_entities re ON re.entity_id=e.id JOIN records r ON r.id=re.record_id
+            WHERE e.type='person' AND r.valid_to IS NULL AND r.status='active'
+        """)
+        graph = dict(n=0, missing=0, foreign=0, duplicate_queries=0)
+        for name, project in people:
+            hits = search.person_graph(name, project=project, hops=2)["records"]
+            graph["n"] += 1
+            graph["missing"] += int(not hits)
+            graph["foreign"] += sum(1 for h in hits if project and h["project"] != project)
+            graph["duplicate_queries"] += int(len(hits) != len({h["id"] for h in hits}))
+        result["people"] = graph
     if cases:
         with cases.open(encoding="utf-8-sig") as stream:
             result["cases"] = _replay(search, _cases(stream))
