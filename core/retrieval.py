@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from heapq import nlargest
+from operator import itemgetter
 from contextvars import ContextVar
 from contextlib import closing
 import sqlite3
@@ -347,11 +349,11 @@ class Retriever:
                 if q_vec:
                     eff_min = float(self.store.cfg.vector_min_sim) if min_vec_sim == 0.58 else float(min_vec_sim)
                     fb_min = float(self.store.cfg.vector_fallback_sim)
-                    scores = [(sim, row["id"]) for row, sim in self._similarities(conn, q_vec)
+                    scores = ((sim, row["id"]) for row, sim in self._similarities(conn, q_vec)
                               if sim >= fb_min and row["tier"] in allowed_tiers
                               and (not proj_filter or row["project"] == proj_filter)
-                              and (not kind_filter or row["kind"].lower() in kind_filter)]
-                    scores.sort(key=lambda x: x[0], reverse=True)
+                              and (not kind_filter or row["kind"].lower() in kind_filter))
+                    scores = nlargest(max(2, top_k * 3), scores, key=itemgetter(0))
                     ranked = {rid: sim for sim, rid in scores[:top_k * 3] if sim >= eff_min}
                     if not ranked and scores and proj_filter:
                         best, rid = scores[0]
@@ -376,7 +378,8 @@ class Retriever:
             use_rrf = bool(vec_ranks)
 
             if self.store.cfg.include_provisional:
-                self._append_provisional(results, q_tokens, proj_filter, kind_filter, query, err_intent, use_rrf, rrf_k)
+                self._append_provisional(results, q_tokens, proj_filter, kind_filter, query, err_intent,
+                                         use_rrf, rrf_k, max(3, top_k))
 
             results.sort(key=lambda x: x["score"], reverse=True)
             if results:
@@ -421,14 +424,11 @@ class Retriever:
             results.append(rec_out)
         return results
 
-    def _append_provisional(self, results, q_tokens, proj_filter, kind_filter, query, err_intent, use_rrf, rrf_k):
+    def _append_provisional(self, results, q_tokens, proj_filter, kind_filter, query, err_intent, use_rrf, rrf_k, limit):
         q_set = set(q_tokens)
-        with closing(self.store.connect_staging()) as sconn:
-            psql = "SELECT * FROM proposals WHERE route_tier = 'T1_PROVISIONAL' AND (expires_at IS NULL OR expires_at > ?)"
-            scope, args = _scope(proj_filter, kind_filter)
-            psql += scope
-            pparams = [datetime.now(timezone.utc).isoformat(), *args]
-            for p in sconn.execute(psql, pparams).fetchall():
+
+        def matches(rows):
+            for p in rows:
                 p_set = set(p["tokens"].split())
                 overlap = len(q_set & p_set) / max(1, len(q_set))
                 p_meta = p["meta_json"] if "meta_json" in p.keys() else ""
@@ -437,21 +437,31 @@ class Retriever:
                     prov_score = (1.0 / (rrf_k + 2) * 0.85) if use_rrf else ((overlap + 0.25 * sig_hits) * 0.85)
                     if p["kind"] == "lesson" and (err_intent or sig_hits > 0):
                         prov_score *= 1.35
-                    prov_item = {
-                        "id": p["id"], "kind": p["kind"], "entity": p["entity"],
-                        "project": p["project"] or "", "title": p["content"][:32],
-                        "content": p["content"], "evidence_quote": p["evidence_quote"],
-                        "source_path": "session://" + p["session_id"] if p["session_id"].startswith(("cc_", "codex_")) else "",
-                        "observed_at": p["created_at"][:10],
-                        "status": "provisional", "freshness_score": 0.85,
-                        "tier": "hot", "score": round(prov_score, 6), "provisional": True,
-                        "meta_json": p_meta, "signature_hits": sig_hits,
-                    }
-                    if p["kind"] == "lesson":
-                        parsed_lesson = parse_lesson_meta(p_meta)
-                        if parsed_lesson:
-                            prov_item["lesson"] = parsed_lesson
-                    results.append(prov_item)
+                    yield round(prov_score, 6), p, p_meta, sig_hits
+
+        with closing(self.store.connect_staging()) as sconn:
+            psql = "SELECT * FROM proposals WHERE route_tier = 'T1_PROVISIONAL' AND (expires_at IS NULL OR expires_at > ?)"
+            scope, args = _scope(proj_filter, kind_filter)
+            psql += scope
+            pparams = [datetime.now(timezone.utc).isoformat(), *args]
+            # The first three results seed entity expansion, even when top_k is smaller.
+            best = nlargest(limit, matches(sconn.execute(psql, pparams)), key=itemgetter(0))
+        for score, p, p_meta, sig_hits in best:
+            prov_item = {
+                "id": p["id"], "kind": p["kind"], "entity": p["entity"],
+                "project": p["project"] or "", "title": p["content"][:32],
+                "content": p["content"], "evidence_quote": p["evidence_quote"],
+                "source_path": "session://" + p["session_id"] if p["session_id"].startswith(("cc_", "codex_")) else "",
+                "observed_at": p["created_at"][:10],
+                "status": "provisional", "freshness_score": 0.85,
+                "tier": "hot", "score": score, "provisional": True,
+                "meta_json": p_meta, "signature_hits": sig_hits,
+            }
+            if p["kind"] == "lesson":
+                parsed_lesson = parse_lesson_meta(p_meta)
+                if parsed_lesson:
+                    prov_item["lesson"] = parsed_lesson
+            results.append(prov_item)
 
     def person_graph(
         self,

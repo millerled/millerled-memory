@@ -138,16 +138,16 @@ def _cmd_forget(args: argparse.Namespace) -> int:
     cfg = MemoryConfig.load(args.config)
     store = MemoryStore(cfg)
     ledger = TombstoneLedger(store)
-    res = ledger.forget_record(args.record_id, reason=args.reason)
+    with _sync_exclusive_lock(cfg.data_dir):
+        res = ledger.forget_record(args.record_id, reason=args.reason, export_views=not args.no_export)
     if not res.get("ok"):
         print(f"[millerled-memory forget] 失败：{res}", file=sys.stderr)
         return 1
-    if not args.no_export:
-        ViewCompiler(store).compile_all()
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(f"[millerled-memory forget] 已永久遗忘 {res['record_id']} -> 墓碑 {res['tombstone_id']}（已防复活并重编视图）")
+        views = "已跳过视图重编" if args.no_export else "已重编视图"
+        print(f"[millerled-memory forget] 已逻辑删除 {res['record_id']} -> 墓碑 {res['tombstone_id']}（{views}）")
     return 0
 
 
@@ -286,7 +286,7 @@ def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
     p_rev.set_defaults(func=_cmd_review)
 
     p_fgt = subparsers.add_parser("forget", help="显式遗忘指定记忆并写入防复活墓碑账本")
-    p_fgt.add_argument("record_id", help="要永久遗忘的主库 record_id")
+    p_fgt.add_argument("record_id", help="要逻辑删除的主库 record_id")
     p_fgt.add_argument("--reason", default="", help="删除/废弃原因")
     p_fgt.add_argument("--no-export", action="store_true", help="不立即重编视图")
     p_fgt.add_argument("--config", default=None, help="指定 config.yaml 路径")

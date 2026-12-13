@@ -8,7 +8,7 @@ import tempfile
 
 from .compiler import ViewCompiler
 from .config import MemoryConfig
-from .store import MemoryStore
+from .store import MemoryStore, has_pending_forget
 
 
 def _check(db, tables):
@@ -25,6 +25,7 @@ def check_deletions(data: Path) -> int:
         return closing(sqlite3.connect((data / name).as_uri() + "?mode=ro", uri=True))
 
     with connect("main.sqlite") as db:
+        pending = has_pending_forget(db)
         deleted = {r[0] for r in db.execute(
             "SELECT id FROM records WHERE status='deleted' AND valid_to IS NOT NULL")}
         if db.execute("SELECT 1 FROM records WHERE status!='active' AND valid_to IS NULL LIMIT 1").fetchone():
@@ -33,6 +34,8 @@ def check_deletions(data: Path) -> int:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "pending_audit" in tables and db.execute("SELECT 1 FROM pending_audit LIMIT 1").fetchone():
             raise ValueError("Unpublished tombstone audit")
+        if pending or has_pending_forget(db):
+            raise ValueError("Pending forget in snapshot")
         ledger = {i: (rid, digest, active) for i, rid, digest, active in db.execute(
             "SELECT id,record_id,content_hash,active FROM tombstones")} if "tombstones" in tables else {}
     if deleted != {rid for rid, _, _ in ledger.values() if rid}:

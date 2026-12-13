@@ -573,3 +573,120 @@ def test_query_replay(store, tmp_path):
     assert result == dict(n=1, top1=1, top8=1, foreign=0, duplicate_queries=0, negatives=2, false_hits=1)
     with store.connect_usage() as db:
         assert db.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
+
+
+def _interrupt_forget(store, monkeypatch, lost, tmp_path):
+    from contextlib import closing
+    add(store)
+    Maintainer(store).run()
+    ledger = TombstoneLedger(store)
+    with closing(store.connect_main_ro()) as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    path = getattr(store.cfg, lost + "_db")
+    with closing(sqlite3.connect(path)) as live, closing(sqlite3.connect(tmp_path / "before.sqlite")) as before:
+        live.backup(before)
+        def stop(ids, export_views):
+            raise InterruptedError("before cleanup")
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "_finish", stop)
+            with pytest.raises(InterruptedError):
+                ledger.forget_record(rid, reason="local test")
+        # Roll just one file back to its last durable state.
+        before.backup(live)
+    return rid
+
+
+@pytest.mark.parametrize("lost", ["main", "staging"])
+def test_recover_one_sided_forget(store, monkeypatch, tmp_path, lost):
+    from core.recovery import restore
+    rid = _interrupt_forget(store, monkeypatch, lost, tmp_path)
+    with pytest.raises(RuntimeError, match="writable recovery"):
+        MemoryStore(store.cfg, readonly=True)
+    with pytest.raises(ValueError, match="Unpublished|Pending forget"):
+        daily_snapshot(store.cfg)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: MemoryStore(store.cfg), range(4)))
+    reopened = MemoryStore(store.cfg)
+    ledger = TombstoneLedger(reopened)
+    assert not Retriever(reopened)._recall_single("alphatest")
+    assert ledger.match(kind="rule", entity="shared", content="alphatest")["record_id"] == rid
+    assert len(ledger.list_active()) == 1
+    events = ledger.jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(events) == 1 and json.loads(events[0])["reason"] == "local test"
+    assert restore(daily_snapshot(store.cfg), tmp_path / "restored")["active"] == 0
+    MemoryStore(store.cfg, readonly=True)
+
+
+def test_forget_recovery_refuses_changed_record(store, monkeypatch, tmp_path):
+    rid = _interrupt_forget(store, monkeypatch, "main", tmp_path)
+    with store.connect_main_rw() as db:
+        db.execute("UPDATE records SET content='different' WHERE id=?", (rid,))
+    with pytest.raises(ValueError, match="changed record"):
+        MemoryStore(store.cfg)
+    with store.connect_main_ro() as db:
+        assert db.execute("SELECT status FROM records WHERE id=?", (rid,)).fetchone()[0] == "active"
+    assert not (store.cfg.data_dir / "tombstones.jsonl").exists()
+    with store.connect_staging() as db:
+        assert db.execute("SELECT count(*) FROM pending_forget").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("export_views", [False, True])
+def test_process_exit_after_commit(store, config, export_views):
+    import subprocess
+    import sys
+    from pathlib import Path
+    add(store)
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    view = ViewCompiler(store).compile_all()["SOUL.md"]
+    assert "alphatest" in view.read_text(encoding="utf-8")
+    child = '''
+import os
+import sys
+from core.cli_commands import main
+from core.tombstone import TombstoneLedger
+TombstoneLedger._finish = lambda *args: os._exit(23)
+main()
+'''
+    command = [sys.executable, "-B", "-c", child, "forget", rid, "--config", str(config)]
+    if not export_views:
+        command.append("--no-export")
+    assert subprocess.run(command, cwd=Path(__file__).resolve().parents[1], timeout=30).returncode == 23
+    recovered = MemoryStore(store.cfg)
+    assert not Retriever(recovered)._recall_single("alphatest")
+    for path in (view, store.cfg.obsidian_vault / "millerled-memory-views" / view.name):
+        assert ("alphatest" in path.read_text(encoding="utf-8")) != export_views
+    assert len(TombstoneLedger(recovered).list_active()) == 1
+
+
+def test_provisional_top_k_stable_under_ties(store):
+    with store.connect_staging() as db:
+        db.executemany('''INSERT INTO proposals
+            (id,content_hash,kind,content,tokens,source_agent,session_id,route_tier,distinct_agents,created_at)
+            VALUES (?,?,'rule',?,?,'test','s','T1_PROVISIONAL','[]','2026-12-13')''',
+            [(str(i), str(i), str(i), "alpha beta" if i >= 64 else "alpha") for i in range(96)])
+    r = Retriever(store)
+    for limit in (1, 2, 8, 40):
+        hits = r._recall_single("alpha beta", top_k=limit)
+        assert [h["id"] for h in hits] == [str(i) for i in [*range(64, 96), *range(64)][:limit]]
+
+
+def test_failed_view_export_retried_on_restart(store, monkeypatch):
+    add(store)
+    Maintainer(store).run()
+    view = ViewCompiler(store).compile_all()["SOUL.md"]
+    assert "alphatest" in view.read_text(encoding="utf-8")
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+
+    def fail(*args):
+        raise OSError("view unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ViewCompiler, "compile_all", fail)
+        with pytest.raises(OSError, match="view unavailable"):
+            TombstoneLedger(store).forget_record(rid, export_views=True)
+    MemoryStore(store.cfg)
+    assert "alphatest" not in view.read_text(encoding="utf-8")
+    assert len(TombstoneLedger(store).jsonl_path.read_text(encoding="utf-8").splitlines()) == 1

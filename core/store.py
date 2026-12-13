@@ -5,7 +5,11 @@ from contextlib import closing
 from pathlib import Path
 from .config import MemoryConfig
 
-_HANDOFF_SCHEMA = """
+_SHARED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_forget (
+    id TEXT PRIMARY KEY, record_id TEXT NOT NULL, digest TEXT NOT NULL,
+    reason TEXT NOT NULL, deleted_at TEXT NOT NULL, export_views INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS handoffs (
     project TEXT PRIMARY KEY,
     content TEXT NOT NULL,
@@ -20,7 +24,7 @@ CREATE TABLE IF NOT EXISTS handoff_history (
 );
 """
 
-MAIN_SCHEMA = _HANDOFF_SCHEMA + """
+MAIN_SCHEMA = _SHARED_SCHEMA + """
 CREATE TABLE IF NOT EXISTS promotions (proposal_id TEXT PRIMARY KEY, record_id TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY,
@@ -84,7 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_entities_label ON entities(label);
 CREATE INDEX IF NOT EXISTS idx_aliases_to ON aliases(to_id);
 """
 
-STAGING_SCHEMA = _HANDOFF_SCHEMA + """
+STAGING_SCHEMA = _SHARED_SCHEMA + """
 CREATE TABLE IF NOT EXISTS proposals (
     id TEXT PRIMARY KEY,
     content_hash TEXT NOT NULL,
@@ -161,17 +165,30 @@ _EXTRA_PROPOSAL_COLS = {
 }
 
 
+def has_pending_forget(conn):
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_forget'").fetchone()
+                and conn.execute("SELECT 1 FROM pending_forget LIMIT 1").fetchone())
+
+
 class MemoryStore:
     def __init__(self, cfg: MemoryConfig, *, queue_only=False, readonly=False):
         self.cfg = cfg
         self.readonly = readonly
         if readonly:
+            for path in (cfg.staging_db, cfg.main_db):
+                if path.is_file():
+                    with closing(self._connect(path, readonly=True)) as conn:
+                        if has_pending_forget(conn):
+                            raise RuntimeError("Pending forget requires writable recovery")
             return
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
-        self._init_db(cfg.staging_db, STAGING_SCHEMA, "proposals", _EXTRA_PROPOSAL_COLS)
+        stage_pending = self._init_db(cfg.staging_db, STAGING_SCHEMA, "proposals", _EXTRA_PROPOSAL_COLS)
         if not queue_only:
-            self._init_db(cfg.main_db, MAIN_SCHEMA, "records", _EXTRA_RECORD_COLS)
+            main_pending = self._init_db(cfg.main_db, MAIN_SCHEMA, "records", _EXTRA_RECORD_COLS)
             self._init_db(cfg.usage_db, USAGE_SCHEMA)
+            if stage_pending or main_pending:
+                from .tombstone import TombstoneLedger
+                TombstoneLedger(self).recover_pending()
 
     @staticmethod
     def _init_db(path: Path, schema: str, table=None, columns=None):
@@ -180,6 +197,7 @@ class MemoryStore:
             if table:
                 MemoryStore._upgrade(conn, table, columns)
             conn.executescript(schema)
+            return bool(table and has_pending_forget(conn))
 
     @staticmethod
     def _upgrade(conn, table, columns):

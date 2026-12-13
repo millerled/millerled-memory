@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .retrieval import tokenize_bilingual
-from .store import MemoryStore
+from .store import MemoryStore, has_pending_forget
 
 TOMBSTONE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_audit (event TEXT NOT NULL);
@@ -58,7 +58,7 @@ class TombstoneLedger:
         self.jsonl_path: Path = store.cfg.data_dir / "tombstones.jsonl"
         with closing(self.store.connect_staging()) as conn:
             conn.executescript(TOMBSTONE_SCHEMA)
-            if conn.execute("SELECT 1 FROM pending_audit LIMIT 1").fetchone():
+            if conn.execute("SELECT 1 FROM pending_audit LIMIT 1").fetchone() and not has_pending_forget(conn):
                 self._flush_audit()
 
     @staticmethod
@@ -94,52 +94,90 @@ class TombstoneLedger:
     @staticmethod
     def _purge_pending(conn, kind, digest):
         # Global tombstones also cover project-scoped and legacy proposal hashes.
-        rows = conn.execute("SELECT id,entity,content FROM proposals WHERE kind=?", (kind,)).fetchall()
+        rows = conn.execute("SELECT id,entity,content FROM proposals WHERE kind=?", (kind,))
         conn.executemany("DELETE FROM proposals WHERE id=?", [
             (r["id"],) for r in rows if compute_content_hash(kind, r["entity"] or "", r["content"]) == digest
         ])
 
-    def forget_record(self, record_id: str, *, reason: str = "") -> dict:
-        """删除主库中的指定记录、清理 FTS5 索引、写入墓碑账本并清理同类暂存提案。"""
-        rid = record_id.strip()
-        now_iso = datetime.now(timezone.utc).isoformat()
+    @contextmanager
+    def _transaction(self):
+        with closing(self.store.connect_staging()) as db, db:
+            db.execute("ATTACH DATABASE ? AS facts", (str(self.store.cfg.main_db),))
+            db.execute("PRAGMA main.synchronous=FULL")
+            db.execute("PRAGMA facts.synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
 
+    def _finish(self, ids, export_views):
+        # Clear only after the original writes in BOTH files have committed.
         self._flush_audit()
-        with closing(self.store.connect_staging()) as sconn, sconn:
-            # One transaction rolls back both changes on SQL errors. WAL is not power-loss atomic across files.
-            sconn.execute("ATTACH DATABASE ? AS facts", (str(self.store.cfg.main_db),))
-            sconn.execute("BEGIN IMMEDIATE")
-            row = sconn.execute(
-                "SELECT kind,entity,content,tokens FROM facts.records WHERE id=?", (rid,)
-            ).fetchone()
+        if export_views:
+            from .compiler import ViewCompiler
+            ViewCompiler(self.store).compile_all()
+        with self._transaction() as db:
+            for schema in ("main", "facts"):
+                db.executemany(f"DELETE FROM {schema}.pending_forget WHERE id=?", ((i,) for i in ids))
+
+    @staticmethod
+    def _record(db, rid):
+        return db.execute("SELECT kind,entity,content,tokens,status,valid_to FROM facts.records WHERE id=?",
+                          (rid,)).fetchone()
+
+    def _apply(self, db, row, intent):
+        tid, rid, digest, reason, ts, _ = intent
+        if not row or compute_content_hash(row["kind"], row["entity"] or "", row["content"]) != digest:
+            raise ValueError("Missing or changed record during forget recovery")
+        prior = db.execute("SELECT record_id,content_hash FROM tombstones WHERE id=?", (tid,)).fetchone()
+        if prior and tuple(prior) != (rid, digest):
+            raise ValueError("Conflicting tombstone during forget recovery")
+        if row["status"] != "deleted" or row["valid_to"] is None:
+            db.execute("UPDATE facts.records SET status='deleted',valid_to=COALESCE(valid_to,?),tier='cold' WHERE id=?",
+                       (ts, rid))
+        db.execute("DELETE FROM facts.records_fts WHERE id=?", (rid,))
+        kind, entity = row["kind"], row["entity"] or ""
+        if prior:
+            return
+        self._purge_pending(db, kind, digest)
+        db.execute("""INSERT INTO tombstones
+            (id,record_id,content_hash,kind,entity,content,tokens,reason,deleted_at,active)
+            VALUES (?,?,?,?,?,?,?,?,?,1)""",
+            (tid, rid, digest, kind, entity, row["content"], row["tokens"], reason, ts))
+        self._queue(db, {"action": "forget", "tombstone_id": tid, "record_id": rid,
+                         "kind": kind, "entity": entity, "content_hash": digest, "reason": reason, "ts": ts})
+
+    def recover_pending(self):
+        with self._transaction() as db:
+            fields = "id,record_id,digest,reason,deleted_at,export_views"
+            intents = db.execute(f"SELECT {fields} FROM main.pending_forget UNION "
+                                 f"SELECT {fields} FROM facts.pending_forget").fetchall()
+            ids = {row["id"] for row in intents}
+            if len(ids) != len(intents):
+                raise ValueError("Conflicting forget intents")
+            for intent in intents:
+                self._apply(db, self._record(db, intent["record_id"]), intent)
+        if ids:
+            self._finish(ids, any(row["export_views"] for row in intents))
+
+    def forget_record(self, record_id: str, *, reason: str = "", export_views: bool = False) -> dict:
+        rid = record_id.strip()
+        self.recover_pending()
+        with self._transaction() as db:
+            row = self._record(db, rid)
             if not row:
                 return {"ok": False, "reason": "record_not_found", "record_id": rid}
-            prior = sconn.execute("SELECT id,content_hash FROM tombstones WHERE record_id=? AND active=1", (rid,)).fetchone()
-            kind, entity, content, tokens = row["kind"], row["entity"] or "", row["content"], row["tokens"]
-            chash = compute_content_hash(kind, entity, content)
-            tid = f"tomb_{uuid.uuid4().hex[:12]}"
-            sconn.execute("UPDATE facts.records SET status='deleted',valid_to=COALESCE(valid_to,?),tier='cold' WHERE id=?",
-                          (now_iso, rid))
-            sconn.execute("DELETE FROM facts.records_fts WHERE id=?", (rid,))
-            self._purge_pending(sconn, kind, chash)
-            if prior:
-                return {"ok": True, "tombstone_id": prior["id"], "record_id": rid, "content_hash": prior["content_hash"]}
-            sconn.execute(
-                """
-                INSERT INTO tombstones
-                (id, record_id, content_hash, kind, entity, content, tokens, reason, deleted_at, active)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                """,
-                (tid, rid, chash, kind, entity, content, tokens, reason.strip(), now_iso),
-            )
-
-            self._queue(sconn, {
-                "action": "forget", "tombstone_id": tid, "record_id": rid,
-                "kind": kind, "entity": entity, "content_hash": chash,
-                "reason": reason.strip(), "ts": now_iso,
-            })
-        self._flush_audit()
-        return {"ok": True, "tombstone_id": tid, "record_id": rid, "content_hash": chash}
+            prior = db.execute("SELECT id FROM tombstones WHERE record_id=? AND active=1", (rid,)).fetchone()
+            tid = prior["id"] if prior else f"tomb_{uuid.uuid4().hex[:12]}"
+            digest = compute_content_hash(row["kind"], row["entity"] or "", row["content"])
+            intent = (tid, rid, digest, reason.strip(), datetime.now(timezone.utc).isoformat(), int(export_views))
+            if not prior:
+                for schema in ("main", "facts"):
+                    db.execute(f"INSERT INTO {schema}.pending_forget VALUES (?,?,?,?,?,?)", intent)
+            else:
+                self._purge_pending(db, row["kind"], digest)
+            self._apply(db, row, intent)
+        if not prior or export_views:
+            self._finish([tid], export_views)
+        return {"ok": True, "tombstone_id": tid, "record_id": rid, "content_hash": digest}
 
     def add_pattern(self, *, kind: str, content: str, entity: str = "", reason: str = "") -> dict:
         """直接登记一条封杀模式（即使当前尚未入主库，也可防止旧快照/蒸馏复活）。"""
