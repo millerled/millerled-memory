@@ -9,11 +9,14 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from adapters.claude_code import collect_claude_code
 from adapters.codex import collect_codex
