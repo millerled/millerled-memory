@@ -42,7 +42,7 @@ def report(cfg, labels=None):
             data["manual"][key] = {"n": n, "yes": c[True], "rate": c[True]/n if n else None}
     return dict(sorted(months.items()))
 
-def audit(cfg):
+def audit(cfg, cases=None):
     """Local title lookup and evidence checks. No model calls, signals or raw data in output."""
     from dataclasses import replace
     from .retrieval import Retriever
@@ -62,17 +62,43 @@ def audit(cfg):
     result = {"active": len(rows), "source": {"verified": evidence[True], "changed": evidence[False],
                                                "unknown": evidence[None]}}
     for name, size in (("title", None), ("prefix", 6)):
-        n = first = found = foreign = duplicates = 0
-        for row in rows:
-            title = (row["title"] or "").strip()
-            if row["tier"] not in ("hot", "warm") or not title:
-                continue
-            hits = search._recall_single(title[:size], project=row["project"], include_warm=True, top_k=8)
-            ids = [h["id"] for h in hits]
+        result[name] = _replay(search, (
+            (title[:size], row["project"], {row["id"]})
+            for row in rows if row["tier"] in ("hot", "warm") and (title := (row["title"] or "").strip())
+        ))
+    if cases:
+        with cases.open(encoding="utf-8-sig") as stream:
+            result["cases"] = _replay(search, _cases(stream))
+    return result
+
+
+def _cases(stream):
+    for number, line in enumerate(stream, 1):
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        query, project, ids = item.get("query"), item.get("project", ""), item.get("expected_ids")
+        if not (isinstance(query, str) and query.strip() and isinstance(project, str)
+                and isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids)):
+            raise ValueError(f"Invalid audit case at line {number}")
+        yield query.strip(), project.strip(), set(ids)
+
+
+def _replay(search, cases):
+    n = first = found = foreign = duplicates = negatives = false_hits = 0
+    for query, project, expected in cases:
+        hits = search._recall_single(query, project=project, include_warm=True, top_k=8)
+        ids = [h["id"] for h in hits]
+        if expected:
             n += 1
-            first += int(ids[:1] == [row["id"]])
-            found += int(row["id"] in ids)
-            foreign += sum(1 for h in hits if row["project"] and h["project"] != row["project"])
-            duplicates += int(len(ids) != len(set(ids)))
-        result[name] = {"n": n, "top1": first, "top8": found, "foreign": foreign, "duplicate_queries": duplicates}
+            first += int(bool(ids) and ids[0] in expected)
+            found += int(not expected.isdisjoint(ids))
+        else:
+            negatives += 1
+            false_hits += int(bool(ids))
+        foreign += sum(1 for h in hits if project and h["project"] != project)
+        duplicates += int(len(ids) != len(set(ids)))
+    result = {"n": n, "top1": first, "top8": found, "foreign": foreign, "duplicate_queries": duplicates}
+    if negatives:
+        result.update(negatives=negatives, false_hits=false_hits)
     return result

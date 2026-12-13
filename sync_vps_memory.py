@@ -409,8 +409,13 @@ def daily_snapshot(cfg: MemoryConfig, day=None) -> Path:
                     raise sqlite3.DatabaseError(name)
         if tomb.is_file():
             shutil.copy2(tomb, Path(temp) / tomb.name)
+        from core.recovery import check_deletions
+        check_deletions(Path(temp))
+        if not (Path(temp) / tomb.name).exists():
+            (today / tomb.name).unlink(missing_ok=True)
         for path in Path(temp).iterdir():
-            path.replace(today / path.name)
+            if path.suffix in (".sqlite", ".jsonl"):
+                path.replace(today / path.name)
     marker.touch()
     completed = sorted(d for d in root.glob("????-??-??") if (d / ".complete").is_file())
     for old in completed[:-7]:

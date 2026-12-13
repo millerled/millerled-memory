@@ -474,3 +474,102 @@ def test_recall_readonly_mode(store):
         db.execute("DELETE FROM records")
     with reader.connect_staging() as db, pytest.raises(sqlite3.OperationalError):
         db.execute("DELETE FROM proposals")
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_audit_interrupted_publication(store, monkeypatch, published):
+    from pathlib import Path
+    from core.recovery import restore
+    add(store)
+    Maintainer(store).run()
+    ledger = TombstoneLedger(store)
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if published:
+            replace(path, target)
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            ledger.forget_record(rid)
+    with pytest.raises(ValueError, match="Unpublished"):
+        daily_snapshot(store.cfg)
+    assert not list(store.cfg.data_dir.parent.rglob(".complete"))
+    reopened = TombstoneLedger(store)
+    tid = reopened.forget_record(rid)["tombstone_id"]
+    assert reopened.restore(tid)
+    assert not reopened.restore(tid)
+    events = [json.loads(line) for line in ledger.jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert [e["action"] for e in events] == ["forget", "restore"]
+    assert restore(daily_snapshot(store.cfg), store.cfg.data_dir.parent / "drill")["active"] == 0
+
+
+def test_snapshot_rejects_mixed_generations(store, tmp_path):
+    from core.recovery import restore
+    add(store)
+    Maintainer(store).run()
+    before = daily_snapshot(store.cfg)
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records").fetchone()[0]
+    TombstoneLedger(store).forget_record(rid)
+    after = daily_snapshot(store.cfg, datetime.now()+timedelta(days=1))
+    shutil.copyfile(before / "main.sqlite", after / "main.sqlite")
+    with pytest.raises(ValueError, match="tombstone mismatch"):
+        restore(after, tmp_path / "invalid")
+    assert not (tmp_path / "invalid").exists()
+
+
+def test_pattern_audit_checks_restore_state(store, tmp_path):
+    from core.recovery import restore
+    ledger = TombstoneLedger(store)
+    tid = ledger.add_pattern(kind="rule", content="blocked")["tombstone_id"]
+    assert ledger.restore(tid)
+    snap = daily_snapshot(store.cfg)
+    log = snap / "tombstones.jsonl"
+    log.write_text(log.read_text(encoding="utf-8").splitlines()[0], encoding="utf-8")
+    with pytest.raises(ValueError, match="Incomplete tombstone"):
+        restore(snap, tmp_path / "invalid")
+
+
+def test_inactive_row_never_exposed(store):
+    add(store)
+    Maintainer(store).run()
+    with store.connect_main_rw() as db:
+        db.execute("UPDATE records SET status='deleted'")
+    r = Retriever(store)
+    assert not r._recall_single("alphatest")
+    assert not r.search_sources("alphatest")["matches"]
+    assert not r.person_graph("alphatest")["records"]
+
+
+def test_grouped_verification(store):
+    folder = store.cfg.obsidian_vault
+    folder.mkdir()
+    path = folder / "shared.jsonl"
+    path.write_text(json.dumps({"a":"测试"}) + "\n" + "broken", encoding="utf-8")
+    rows = [dict(source_path=str(path), evidence_quote=q) for q in ("测试", "测试", "absent")]
+    verify_local(rows, store.cfg)
+    assert [row.get("source_verified") for row in rows] == [True, True, None]
+    path.write_text("{}","utf-8")
+    verify_local(rows, store.cfg)
+    assert rows[-1]["source_verified"] is False
+
+
+def test_query_replay(store, tmp_path):
+    from core.quality import audit
+    add(store, "夜间备份保留七天", "A")
+    add(store, "夜间备份保留三天", "B")
+    Maintainer(store).run()
+    with store.connect_main_ro() as db:
+        rid = db.execute("SELECT id FROM records WHERE project='A'").fetchone()[0]
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text("\n".join(json.dumps(dict(query="夜间备份保留多久", project=p, expected_ids=ids))
+                              for p, ids in [("A", [rid]), ("C", []), ("B", [])]), encoding="utf-8")
+    result = audit(store.cfg, cases)["cases"]
+    assert result == dict(n=1, top1=1, top8=1, foreign=0, duplicate_queries=0, negatives=2, false_hits=1)
+    with store.connect_usage() as db:
+        assert db.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0

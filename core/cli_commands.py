@@ -237,9 +237,9 @@ def _cmd_restore(args):
 
 def _cmd_audit(args):
     from .quality import audit
-    result = audit(MemoryConfig.load(args.config))
+    result = audit(MemoryConfig.load(args.config), args.cases)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return int(any(result[k]["foreign"] or result[k]["duplicate_queries"] for k in ("title", "prefix")))
+    return int(any(result[k]["foreign"] or result[k]["duplicate_queries"] for k in ("title", "prefix", "cases") if k in result))
 
 
 def _cmd_quality(args):
@@ -256,6 +256,7 @@ def register_core_commands(subparsers: argparse._SubParsersAction) -> None:
 
     audit = subparsers.add_parser("audit", help="只读核验本地原文与热温层标题检索，仅输出汇总")
     audit.add_argument("--config", required=True)
+    audit.add_argument("--cases", type=Path, help="JSONL query/project/expected_ids")
     audit.set_defaults(func=_cmd_audit)
 
     quality = subparsers.add_parser("quality", help="按月汇总评审、使用与人工核验结果")

@@ -112,7 +112,7 @@ class Retriever:
         ver = (stat.st_ino, stat.st_mtime_ns, revision, dimension)
         if ver == self._vec_cache_ver:
             return
-        where = " FROM records WHERE tier IN ('hot','warm') AND valid_to IS NULL"
+        where = " FROM records WHERE tier IN ('hot','warm') AND valid_to IS NULL AND status='active'"
         if dimension is None:
             where += " AND length(embedding)>0 AND length(embedding)%4=0"
             args = ()
@@ -192,7 +192,7 @@ class Retriever:
     def _known_entities_hint(self, project="") -> list[str]:
         with closing(self.store.connect_main_ro()) as conn:
             rows = conn.execute(
-                "SELECT DISTINCT entity FROM records WHERE valid_to IS NULL AND entity != '' "
+                "SELECT DISTINCT entity FROM records WHERE valid_to IS NULL AND status='active' AND entity != '' "
                 "AND (?='' OR project=?) LIMIT 25", (project or "", project or "")
             ).fetchall()
         return [r["entity"] for r in rows]
@@ -285,7 +285,7 @@ class Retriever:
                        r.status, r.freshness_score, r.tier, r.meta_json, bm25(records_fts) AS bm25_rank
                 FROM records_fts f
                 JOIN records r ON r.id = f.id
-                WHERE records_fts MATCH ? AND r.tier IN ({placeholders}) AND r.valid_to IS NULL
+                WHERE records_fts MATCH ? AND r.tier IN ({placeholders}) AND r.valid_to IS NULL AND r.status='active'
             """
             scope, args = _scope(proj_filter, kind_filter, "r.")
             sql += scope + " ORDER BY bm25_rank ASC LIMIT ?"
@@ -326,8 +326,7 @@ class Retriever:
                     SELECT r.id,r.kind,r.entity,r.project,r.title,r.content,r.evidence_quote,
                            r.source_path,r.observed_at,r.last_confirmed_at,r.status,
                            r.freshness_score,r.tier,r.meta_json
-                    FROM records r WHERE {title_clause} AND r.valid_to IS NULL
-                        AND r.status='active' AND r.tier IN ({placeholders}) {scope}
+                    FROM records r WHERE {title_clause} AND r.valid_to IS NULL AND r.status='active' AND r.tier IN ({placeholders}) {scope}
                     ORDER BY (r.title=? COLLATE NOCASE) DESC, r.freshness_score DESC, r.rowid LIMIT ?
                 """, [title_param, *allowed_tiers, *args, phrase, top_k*3])
                 english_term = bool(fts_ranks and phrase.isalnum() and phrase.isascii())
@@ -364,7 +363,7 @@ class Retriever:
                         rows = conn.execute(f"""
                             SELECT id, kind, entity, project, title, content, evidence_quote, source_path,
                                    observed_at, last_confirmed_at, status, freshness_score, tier, meta_json
-                            FROM records WHERE id IN ({marks}) AND valid_to IS NULL
+                            FROM records WHERE id IN ({marks}) AND valid_to IS NULL AND status='active'
                                 AND tier IN ({placeholders}) {scope}
                         """, [*ranked, *allowed_tiers, *args])
                         current = {r["id"]: dict(r) for r in rows}
@@ -496,7 +495,7 @@ class Retriever:
                            r.evidence_quote, r.source_path, r.observed_at, r.status, r.tier
                     FROM record_entities re
                     JOIN records r ON r.id = re.record_id
-                    WHERE re.entity_id IN ({ph}) AND r.valid_to IS NULL
+                    WHERE re.entity_id IN ({ph}) AND r.valid_to IS NULL AND r.status='active'
                 """
                 params: list = [*expanded]
                 if proj_filter:
@@ -514,7 +513,7 @@ class Retriever:
                     SELECT id, kind, entity, project, title, content, evidence_quote,
                            source_path, observed_at, status, tier
                     FROM records
-                    WHERE valid_to IS NULL AND (content LIKE ? OR evidence_quote LIKE ?)
+                    WHERE valid_to IS NULL AND status='active' AND (content LIKE ? OR evidence_quote LIKE ?)
                 """
                 fparams: list = [f"%{name}%", f"%{name}%"]
                 if proj_filter:
@@ -557,7 +556,7 @@ class Retriever:
                     SELECT id, kind, project, title, content, evidence_quote, source_path,
                            evidence_start, evidence_end, observed_at, status
                     FROM records
-                    WHERE valid_to IS NULL AND (evidence_quote LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')
+                    WHERE valid_to IS NULL AND status='active' AND (evidence_quote LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')
                 """
                 literal = q.replace("!", "!!").replace("%", "!%").replace("_", "!_")
                 params: list = [f"%{literal}%", f"%{literal}%"]

@@ -20,10 +20,13 @@ def verify_local(matches, cfg):
                     sessions["session://" + prefix + p.stem] = p
         except sqlite3.Error:
             pass
+    grouped = {}
     for row in matches:
         name, quote = row.get("source_path") or "", row.get("evidence_quote")
         if row.get("source_verified") is not None or not quote:
             continue
+        grouped.setdefault(name, []).append(row)
+    for name, rows in grouped.items():
         path = sessions.get(name, Path(name))
         if path.drive.startswith(chr(92)) or not path.is_absolute() or not any(path.is_relative_to(root) for root in roots):
             continue
@@ -35,9 +38,30 @@ def verify_local(matches, cfg):
                 continue
             with path.open(encoding="utf-8", errors="replace") as stream:
                 if path.suffix.lower() == ".jsonl":
-                    row["source_verified"] = any(quote in line or quote in json.dumps(
-                        json.loads(line), ensure_ascii=False) for line in stream if line.strip())
+                    _verify_session(stream, rows)
                 else:
-                    row["source_verified"] = quote in stream.read()
+                    text = stream.read()
+                    for row in rows:
+                        row["source_verified"] = row["evidence_quote"] in text
         except (OSError, ValueError):
             continue
+
+
+def _verify_session(stream, rows):
+    pending = {}
+    for row in rows:
+        pending.setdefault(row["evidence_quote"], []).append(row)
+
+    def match(text):
+        for quote in list(pending):
+            if quote in text:
+                for row in pending.pop(quote):
+                    row["source_verified"] = True
+        return not pending
+
+    for line in stream:
+        if line.strip() and (match(line) or match(json.dumps(json.loads(line), ensure_ascii=False))):
+            return
+    for group in pending.values():
+        for row in group:
+            row["source_verified"] = False

@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import closing, nullcontext
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +13,7 @@ from .retrieval import tokenize_bilingual
 from .store import MemoryStore
 
 TOMBSTONE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_audit (event TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tombstones (
     id TEXT PRIMARY KEY,
     record_id TEXT DEFAULT '',
@@ -23,6 +26,7 @@ CREATE TABLE IF NOT EXISTS tombstones (
     deleted_at TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1
 );
+CREATE INDEX IF NOT EXISTS idx_tombstones_record ON tombstones(record_id, active);
 CREATE INDEX IF NOT EXISTS idx_tombstones_hash ON tombstones(content_hash, active);
 CREATE INDEX IF NOT EXISTS idx_tombstones_kind_ent ON tombstones(kind, entity, active);
 """
@@ -52,13 +56,40 @@ class TombstoneLedger:
         self.store = store
         self.jaccard_threshold = float(jaccard_threshold)
         self.jsonl_path: Path = store.cfg.data_dir / "tombstones.jsonl"
-        with self.store.connect_staging() as conn:
+        with closing(self.store.connect_staging()) as conn:
             conn.executescript(TOMBSTONE_SCHEMA)
+            if conn.execute("SELECT 1 FROM pending_audit LIMIT 1").fetchone():
+                self._flush_audit()
 
-    def _append_audit(self, event: dict) -> None:
-        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.jsonl_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    @staticmethod
+    def _queue(conn, event):
+        conn.execute("INSERT INTO pending_audit VALUES (?)", (json.dumps(event, ensure_ascii=False),))
+
+    def _flush_audit(self):
+        # Serialize publishers and retry after a crash between file replacement and commit.
+        with closing(self.store.connect_staging()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            pending = [r[0] for r in db.execute("SELECT event FROM pending_audit ORDER BY rowid")]
+            if not pending:
+                return
+            missing = set(pending)
+            path = self.jsonl_path
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                target = Path(tmp) / path.name
+                with target.open("w", encoding="utf-8", newline="\n") as out:
+                    if path.exists():
+                        with path.open(encoding="utf-8-sig") as old:
+                            for line in old:
+                                line = line.rstrip("\n")
+                                missing.discard(line)
+                                out.write(line + "\n")
+                    for line in pending:
+                        if line in missing:
+                            out.write(line + "\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+                target.replace(path)
+            db.execute("DELETE FROM pending_audit")
 
     @staticmethod
     def _purge_pending(conn, kind, digest):
@@ -73,6 +104,7 @@ class TombstoneLedger:
         rid = record_id.strip()
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        self._flush_audit()
         with closing(self.store.connect_staging()) as sconn, sconn:
             # One transaction rolls back both changes on SQL errors. WAL is not power-loss atomic across files.
             sconn.execute("ATTACH DATABASE ? AS facts", (str(self.store.cfg.main_db),))
@@ -101,11 +133,12 @@ class TombstoneLedger:
                 (tid, rid, chash, kind, entity, content, tokens, reason.strip(), now_iso),
             )
 
-        self._append_audit({
-            "action": "forget", "tombstone_id": tid, "record_id": rid,
-            "kind": kind, "entity": entity, "content_hash": chash,
-            "reason": reason.strip(), "ts": now_iso,
-        })
+            self._queue(sconn, {
+                "action": "forget", "tombstone_id": tid, "record_id": rid,
+                "kind": kind, "entity": entity, "content_hash": chash,
+                "reason": reason.strip(), "ts": now_iso,
+            })
+        self._flush_audit()
         return {"ok": True, "tombstone_id": tid, "record_id": rid, "content_hash": chash}
 
     def add_pattern(self, *, kind: str, content: str, entity: str = "", reason: str = "") -> dict:
@@ -115,7 +148,7 @@ class TombstoneLedger:
         tokens = tokenize_bilingual(content)
         tid = f"tomb_{uuid.uuid4().hex[:12]}"
 
-        with self.store.connect_staging() as sconn:
+        with closing(self.store.connect_staging()) as sconn, sconn:
             sconn.execute(
                 """
                 INSERT INTO tombstones
@@ -126,10 +159,11 @@ class TombstoneLedger:
             )
             self._purge_pending(sconn, kind, chash)
 
-        self._append_audit({
-            "action": "block_pattern", "tombstone_id": tid, "kind": kind,
-            "entity": entity.strip(), "content_hash": chash, "reason": reason.strip(), "ts": now_iso,
-        })
+            self._queue(sconn, {
+                "action": "block_pattern", "tombstone_id": tid, "kind": kind,
+                "entity": entity.strip(), "content_hash": chash, "reason": reason.strip(), "ts": now_iso,
+            })
+        self._flush_audit()
         return {"ok": True, "tombstone_id": tid, "content_hash": chash}
 
     def match(
@@ -158,7 +192,7 @@ class TombstoneLedger:
             rows = sconn.execute(
                 "SELECT id, record_id, kind, entity, tokens, reason, deleted_at FROM tombstones WHERE active = 1 AND kind = ?",
                 (kind,),
-            ).fetchall()
+            )
             for r in rows:
                 t_ent = (r["entity"] or "").strip().lower()
                 if t_ent and ent_low and t_ent != ent_low:
@@ -174,18 +208,19 @@ class TombstoneLedger:
     def restore(self, tombstone_id: str) -> bool:
         """解除某条墓碑封杀（软恢复，保留审计历史）。"""
         tid = tombstone_id.strip()
-        with self.store.connect_staging() as sconn:
+        with closing(self.store.connect_staging()) as sconn, sconn:
             cur = sconn.execute("UPDATE tombstones SET active = 0 WHERE id = ? AND active = 1", (tid,))
             changed = cur.rowcount > 0
-        if changed:
-            self._append_audit({
-                "action": "restore", "tombstone_id": tid,
-                "ts": datetime.now(timezone.utc).isoformat(),
-            })
+            if changed:
+                self._queue(sconn, {
+                    "action": "restore", "tombstone_id": tid,
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                })
+        self._flush_audit()
         return changed
 
     def list_active(self) -> list[dict]:
-        with self.store.connect_staging() as sconn:
+        with closing(self.store.connect_staging()) as sconn, sconn:
             rows = sconn.execute(
                 "SELECT id, record_id, kind, entity, content, reason, deleted_at FROM tombstones WHERE active = 1 ORDER BY deleted_at DESC"
             ).fetchall()

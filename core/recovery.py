@@ -19,6 +19,50 @@ def _check(db, tables):
         raise ValueError("SQLite integrity check failed")
 
 
+def check_deletions(data: Path) -> int:
+    """Reject mixed generations even when each individual SQLite file is valid."""
+    def connect(name):
+        return closing(sqlite3.connect((data / name).as_uri() + "?mode=ro", uri=True))
+
+    with connect("main.sqlite") as db:
+        deleted = {r[0] for r in db.execute(
+            "SELECT id FROM records WHERE status='deleted' AND valid_to IS NOT NULL")}
+        if db.execute("SELECT 1 FROM records WHERE status!='active' AND valid_to IS NULL LIMIT 1").fetchone():
+            raise ValueError("Inactive record without end date")
+    with connect("staging.sqlite") as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "pending_audit" in tables and db.execute("SELECT 1 FROM pending_audit LIMIT 1").fetchone():
+            raise ValueError("Unpublished tombstone audit")
+        ledger = {i: (rid, digest, active) for i, rid, digest, active in db.execute(
+            "SELECT id,record_id,content_hash,active FROM tombstones")} if "tombstones" in tables else {}
+    if deleted != {rid for rid, _, _ in ledger.values() if rid}:
+        raise ValueError("Record and tombstone mismatch")
+    audit = data / "tombstones.jsonl"
+    if audit.is_symlink() or (ledger and not audit.is_file()):
+        raise ValueError("Missing or invalid tombstone audit")
+    states = {}
+    if audit.is_file():
+        with audit.open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                tid = event.get("tombstone_id")
+                if tid not in ledger:
+                    raise ValueError("Unknown tombstone in audit")
+                rid, digest, _ = ledger[tid]
+                if event.get("action") == "restore" and states.get(tid):
+                    states[tid] = False
+                elif (tid not in states and event.get("action") == ("forget" if rid else "block_pattern")
+                      and event.get("record_id", "") == rid and event.get("content_hash") == digest):
+                    states[tid] = True
+                else:
+                    raise ValueError("Invalid tombstone audit event")
+    if any(states.get(i) != active for i, (_, _, active) in ledger.items()):
+        raise ValueError("Incomplete tombstone audit")
+    return len(ledger)
+
+
 def restore(snapshot: Path, destination: Path) -> dict:
     snapshot = snapshot.resolve(strict=True)
     destination = destination.absolute()
@@ -45,27 +89,25 @@ def restore(snapshot: Path, destination: Path) -> dict:
             with closing(sqlite3.connect(target)) as db:
                 _check(db, tables)
                 if name == "main":
-                    active = dict(db.execute("SELECT id,tokens FROM records WHERE valid_to IS NULL"))
-                    indexed = db.execute("SELECT id,tokens FROM records_fts").fetchall()
-                    if len(indexed) != len(active) or dict(indexed) != active:
+                    active = db.execute("SELECT count(*) FROM records WHERE valid_to IS NULL").fetchone()[0]
+                    indexed, unique, matching = db.execute("""
+                        SELECT count(*), count(DISTINCT f.id), count(r.id)
+                        FROM records_fts f LEFT JOIN records r
+                        ON r.id=f.id AND r.valid_to IS NULL AND r.tokens=f.tokens
+                    """).fetchone()
+                    if not active == indexed == unique == matching:
                         raise ValueError("FTS record or token mismatch")
-                    counts["active"] = len(active)
+                    counts["active"] = active
                 if name == "staging":
                     counts["proposals"] = db.execute("SELECT count(*) FROM proposals").fetchone()[0]
-                    has_ledger = db.execute("SELECT 1 FROM sqlite_master WHERE name='tombstones'").fetchone()
-                    tombs = {r[0] for r in db.execute("SELECT id FROM tombstones")} if has_ledger else set()
-                    counts["tombstones"] = len(tombs)
                 if name == "usage":
                     counts["usage_events"] = db.execute("SELECT count(*) FROM usage_events").fetchone()[0]
         audit = snapshot / "tombstones.jsonl"
-        if audit.is_symlink() or (tombs and not audit.is_file()):
-            raise ValueError("Missing or invalid tombstone audit")
+        if audit.is_symlink():
+            raise ValueError("Invalid tombstone audit")
         if audit.is_file():
             shutil.copyfile(audit, data / audit.name)
-            with (data / audit.name).open(encoding="utf-8-sig") as stream:
-                logged = {json.loads(line).get("tombstone_id") for line in stream if line.strip()}
-            if not tombs <= logged:
-                raise ValueError("Incomplete tombstone audit")
+        counts["tombstones"] = check_deletions(data)
         cfg = MemoryConfig(data, *(data / (n+".sqlite") for n in (*required, "sessions")), base / "views")
         store = MemoryStore(cfg)
         counts["handoffs"] = len(store.handoffs(content=False))
