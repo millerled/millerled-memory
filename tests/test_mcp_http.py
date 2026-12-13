@@ -192,6 +192,32 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
         assert ok.status_code == 200
 
 
+def test_task_feedback_uses_server_token_identity(tmp_path: Path) -> None:
+    cfg = _write_test_cfg(tmp_path)
+    tokens = tmp_path / "tokens.yaml"
+    tokens.write_text("one: client-one\ntwo: client-two\n", encoding="utf-8")
+    app = build_http_app(cfg, tokens_file=tokens)
+    with TestClient(app, base_url="http://127.0.0.1:8390") as client:
+        def call(token, name, **args):
+            res = client.post("/mcp", headers={
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-06-18",
+                "Authorization": "Bearer " + token,
+            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}})
+            assert res.status_code == 200
+            return res.json()["result"]["structuredContent"]
+
+        assert call("one", "propose_memory", kind="rule", content="task probe", project="local")["accepted"]
+        scope = dict(project="local", task_id="task-1", session_id="test-1")
+        exposed = call("one", "recall", query="task probe", agent_id="client-two", **scope)
+        ids = [row["id"] for row in exposed["items"]]
+        assert exposed["outcome_tracking"]["exposed"] == 1
+        ack = dict(record_ids=ids, outcome="unused", evidence_kind="not_applied", **scope)
+        assert call("two", "ack_memory", agent_id="client-one", **ack)["not_exposed"] == 1
+        assert call("one", "ack_memory", **ack)["newly_recorded"] == 1
+
+
 def test_remote_mcp_bridge_stdio_to_http_end_to_end(tmp_path: Path) -> None:
     import socket
     import sys
@@ -350,6 +376,19 @@ def test_remote_mcp_bridge_offline_fallback_and_write_queue(tmp_path: Path) -> N
                 )
                 assert not q_ack.is_error
                 assert q_ack.structured_content["queued_offline"] is True
+
+                tracked = await session.call_tool("recall", {
+                    "query": "断网 降级 读取本地同步备份", "project": "OfflineFallback",
+                    "task_id": "offline-check", "session_id": "s-off",
+                })
+                assert tracked.structured_content["outcome_tracking"] == {"status": "read_only", "exposed": 0}
+                asserted = await session.call_tool("ack_memory", {
+                    "record_ids": [tracked.structured_content["items"][0]["id"]],
+                    "project": "OfflineFallback", "task_id": "offline-check", "session_id": "s-off",
+                    "outcome": "unused", "evidence_kind": "not_applied",
+                })
+                assert asserted.is_error
+                assert asserted.structured_content["reason"] == "task_feedback_requires_online_exposure"
 
                 bad_hoff = await session.call_tool(
                     "save_handoff",

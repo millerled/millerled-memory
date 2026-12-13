@@ -178,6 +178,16 @@ def create_bridge_server(
                             isError=local_res.is_error,
                         )
             elif params.name in _QUEUEABLE_WRITES:
+                if params.name == "ack_memory" and (
+                    patched_args.get("outcome") not in ("used", "wrong")
+                    or any(patched_args.get(k) is not None for k in ("project", "task_id", "evidence_kind", "evidence_ref"))
+                ):
+                    result = {"ok": False, "delivery": "rejected", "reason": "task_feedback_requires_online_exposure"}
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=json.dumps(result))],
+                        structuredContent=result,
+                        isError=True,
+                    )
                 from core.config import MemoryConfig
                 from sync_vps_memory import enqueue_offline_ack, enqueue_offline_proposal
 

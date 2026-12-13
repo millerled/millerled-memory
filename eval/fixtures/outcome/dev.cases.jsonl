@@ -1,0 +1,8 @@
+{"at":"2025-01-25T12:00:00+00:00","project":"CEDAR","group":"revision","query":"夜间快照保留几天？","expected":["backup-old"],"session":"fixture-reader-0"}
+{"at":"2025-02-05T12:00:00+00:00","project":"CEDAR","group":"revision","query":"夜间快照保留几天？","expected":["backup-new"],"session":"fixture-reader-1","obsolete":["backup-old"]}
+{"at":"2025-02-05T12:00:00+00:00","project":"CEDAR","group":"ambiguous","query":"坏了要回到昨天，能回多久？","expected":["backup-new"],"session":"fixture-reader-2","obsolete":["backup-old"]}
+{"at":"2025-02-06T12:00:00+00:00","project":"QUARTZ","group":"carryover","query":"搜索数据库用什么？","expected":["backend"],"session":"fixture-reader-3"}
+{"at":"2025-02-06T12:00:00+00:00","project":"QUARTZ","group":"carryover","query":"preview 分支 的约定","expected":["branch"],"session":"fixture-reader-4"}
+{"at":"2025-02-06T12:00:00+00:00","project":"CEDAR","group":"wrong_scope","query":"preview 分支 的约定","expected":[],"session":"fixture-reader-5"}
+{"at":"2025-02-06T12:00:00+00:00","project":"CEDAR","group":"unanswered","query":"工作日几点开门领钥匙？","expected":[],"session":"fixture-reader-6"}
+{"at":"2025-02-08T12:00:00+00:00","project":"CEDAR","group":"carryover","query":"检修窗口在什么时候？","expected":["cadence"],"session":"fixture-reader-7"}

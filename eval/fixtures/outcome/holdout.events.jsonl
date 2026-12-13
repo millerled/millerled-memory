@@ -1,0 +1,7 @@
+{"at":"2025-06-01T00:00:00+00:00","project":"LUMEN","id":"camera-old","kind":"decision","slot":"camera","content":"会议直播用东侧相机采主画面。","session":"fixture-writer-0"}
+{"at":"2025-06-15T00:00:00+00:00","project":"LUMEN","id":"camera-new","kind":"decision","slot":"camera","content":"会议直播改用中间相机采主画面，东侧备用。","session":"fixture-writer-1"}
+{"at":"2025-06-03T00:00:00+00:00","project":"LUMEN","id":"contrast","kind":"constraint","slot":"graphic","content":"图示必须保留高对比度，红绿不作唯一分类依据。","session":"fixture-writer-2"}
+{"at":"2025-06-04T00:00:00+00:00","project":"ORCHID","id":"roster","kind":"rule","slot":"review","content":"鱼类观察名单由志愿者队长复核、签名。","session":"fixture-writer-3"}
+{"at":"2025-06-08T00:00:00+00:00","project":"ORCHID","id":"river","kind":"event","slot":"river","content":"调查路线从河口西岸出发，终点是浅滩。","session":"fixture-writer-4"}
+{"at":"2025-06-09T00:00:00+00:00","project":"FIELDBOOK","id":"format","kind":"workflow","slot":"transfer","content":"把出土记录导出成 CSV；纸质备份贴唯一编号。","session":"fixture-writer-5"}
+{"at":"2025-06-10T00:00:00+00:00","project":"FIELDBOOK","id":"preservation","kind":"decision","slot":"storage","content":"陶片暂时放入阴凉的二号保管箱，不放展示室。","session":"fixture-writer-6"}

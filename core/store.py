@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS hook_suppress (
     reason TEXT DEFAULT '',
     suppressed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_feedback (
+    actor TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT NOT NULL,
+    task_id TEXT NOT NULL, record_id TEXT NOT NULL,
+    exposed_at TEXT NOT NULL, outcome TEXT, assessed_at TEXT,
+    evidence_kind TEXT, evidence_ref TEXT,
+    PRIMARY KEY (actor, session_id, project, task_id, record_id)
+) WITHOUT ROWID;
 """
 
 _EXTRA_RECORD_COLS = {

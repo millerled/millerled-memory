@@ -1,0 +1,12 @@
+{"at":"2025-06-12T12:00:00+00:00","project":"LUMEN","group":"revision","query":"会议直播用哪台相机？","expected":["camera-old"],"session":"fixture-reader-0"}
+{"at":"2025-07-02T12:00:00+00:00","project":"LUMEN","group":"revision","query":"会议直播用哪台相机？","expected":["camera-new"],"session":"fixture-reader-1","obsolete":["camera-old"]}
+{"at":"2025-07-02T12:00:00+00:00","project":"LUMEN","group":"ambiguous","query":"实际投屏的人该切到哪个机位？","expected":["camera-new"],"session":"fixture-reader-2","obsolete":["camera-old"]}
+{"at":"2025-07-03T12:00:00+00:00","project":"LUMEN","group":"carryover","query":"图示的对比度有什么要求？","expected":["contrast"],"session":"fixture-reader-3"}
+{"at":"2025-07-03T12:00:00+00:00","project":"ORCHID","group":"carryover","query":"鱼类观察名单找谁签名？","expected":["roster"],"session":"fixture-reader-4"}
+{"at":"2025-07-03T12:00:00+00:00","project":"ORCHID","group":"ambiguous","query":"调查志愿者去哪边集合出发？","expected":["river"],"session":"fixture-reader-5"}
+{"at":"2025-07-04T12:00:00+00:00","project":"FIELDBOOK","group":"carryover","query":"出土记录导出什么格式？","expected":["format"],"session":"fixture-reader-6"}
+{"at":"2025-07-04T12:00:00+00:00","project":"FIELDBOOK","group":"ambiguous","query":"挖到的碎陶器最后搁在哪里？","expected":["preservation"],"session":"fixture-reader-7"}
+{"at":"2025-07-04T12:00:00+00:00","project":"FIELDBOOK","group":"wrong_scope","query":"鱼类观察名单找谁签名？","expected":[],"session":"fixture-reader-8"}
+{"at":"2025-07-05T12:00:00+00:00","project":"ORCHID","group":"wrong_scope","query":"会议直播用哪台相机？","expected":[],"session":"fixture-reader-9"}
+{"at":"2025-07-05T12:00:00+00:00","project":"LUMEN","group":"unanswered","query":"会议哪天交报名费？","expected":[],"session":"fixture-reader-10"}
+{"at":"2025-07-05T12:00:00+00:00","project":"ORCHID","group":"unanswered","query":"填写观察名单的表格密码是多少？","expected":[],"session":"fixture-reader-11"}

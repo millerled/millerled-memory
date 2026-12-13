@@ -5,6 +5,8 @@ from datetime import date
 import json
 import sqlite3
 
+from .feedback import OUTCOMES
+
 METRICS = ("hit", "misleading", "stale", "cross_project", "handoff_success", "repeat_instruction", "obsolete_workflow")
 
 
@@ -17,6 +19,31 @@ def report(cfg, labels=None):
         for month, verdict, n in db.execute(
                 "SELECT substr(judged_at,1,7),verdict,count(*) FROM judge_evaluations GROUP BY 1,2"):
             months[month].setdefault("judge", {})[verdict] = n
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_feedback'").fetchone():
+            feedback_months = defaultdict(Counter)
+            sources = defaultdict(Counter)
+            delays = Counter()
+            for month, outcome, evidence, n, delay in db.execute("""
+                SELECT substr(exposed_at,1,7),outcome,evidence_kind,count(*),
+                       sum(max(0,(julianday(assessed_at)-julianday(exposed_at))*86400))
+                FROM task_feedback GROUP BY 1,2,3
+            """):
+                feedback_months[month][outcome] += n
+                if evidence is not None:
+                    sources[month][evidence] += n
+                delays[month] += delay or 0.0
+            for month, verdict in feedback_months.items():
+                values = {name: verdict[name] for name in OUTCOMES}
+                rated = sum(values.values())
+                known = rated - verdict["unknown"]
+                months[month]["task_feedback"] = {
+                    "exposed": sum(verdict.values()), "unrated": verdict[None], "rated": rated,
+                    "known": known, "outcomes": values,
+                    "helpful_over_known": values["helpful"] / known if known else None,
+                    "misleading_over_known": values["misleading"] / known if known else None,
+                    "evidence_sources": dict(sources[month]),
+                    "mean_assessment_delay_seconds": round(delays[month] / rated, 3) if rated else None,
+                }
     counts = defaultdict(Counter)
     if labels:
         with labels.open(encoding="utf-8-sig") as stream:

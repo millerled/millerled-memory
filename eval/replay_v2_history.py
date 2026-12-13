@@ -90,7 +90,7 @@ def validate(events, cases):
             raise ValueError(f"Invalid, non-prior, or same-session label at case row {i}") from None
 
 
-def replay(events, cases, scratch, top_k):
+def replay(events, cases, scratch, top_k, embedder=None):
     # Imported here so the same evaluator can exercise an archived checkout.
     from core.config import MemoryConfig
     from core.maintainer import Maintainer
@@ -119,8 +119,8 @@ def replay(events, cases, scratch, top_k):
         for module in ("write_gate", "maintainer", "retrieval"):
             stack.enter_context(patch(f"core.{module}.datetime", Clock))
         store = MemoryStore(cfg)
-        gate, maintain = WriteGate(store), Maintainer(store)
-        reader = Retriever(MemoryStore(cfg, readonly=True))
+        gate, maintain = WriteGate(store), Maintainer(store, embedder)
+        reader = Retriever(MemoryStore(cfg, readonly=True), embedder)
         promoted = {}
         proposals = {}
         try:
@@ -179,6 +179,8 @@ def main(argv=None):
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True, help="Existing local directory for the isolated replay DBs")
     parser.add_argument("--checkout", type=Path, help="Optional v2 source checkout to compare")
+    parser.add_argument("--offline-vector-cache", type=Path,
+                        help="Optional existing FastEmbed cache with BAAI/bge-small-zh-v1.5; never download")
     parser.add_argument("--top-k", type=int, default=8, choices=range(1, 21))
     args = parser.parse_args(argv)
     if args.checkout:
@@ -194,7 +196,26 @@ def main(argv=None):
     except Exception as exc:
         parser.error(f"Cannot read inputs ({type(exc).__name__})")
     try:
-        print(json.dumps(replay(events, cases, args.scratch.resolve(), args.top_k), sort_keys=True))
+        embedder = None
+        if args.offline_vector_cache:
+            if not args.offline_vector_cache.is_dir():
+                parser.error("Offline vector cache does not exist")
+            # Never allow model initialization or the benchmark to establish a network connection.
+            def no_network(event, _args):
+                if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
+                    raise RuntimeError("Network disabled for benchmark model")
+
+            sys.addaudithook(no_network)
+            from fastembed import TextEmbedding
+            from core.embeddings import LocalEmbedder
+
+            model = TextEmbedding(model_name="BAAI/bge-small-zh-v1.5",
+                                  cache_dir=str(args.offline_vector_cache.resolve()),
+                                  local_files_only=True, threads=1)
+            embedder = LocalEmbedder(enabled=True, embed_fn=lambda texts: [v.tolist() for v in model.embed(texts)])
+        result = replay(events, cases, args.scratch.resolve(), args.top_k, embedder)
+        result["retrieval"] = "lexical+offline_vector" if embedder else "lexical"
+        print(json.dumps(result, sort_keys=True))
     except Exception as exc:
         parser.error(f"Replay failed ({type(exc).__name__})")
 

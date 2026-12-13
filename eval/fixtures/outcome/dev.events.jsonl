@@ -1,0 +1,5 @@
+{"at":"2025-01-01T00:00:00+00:00","project":"CEDAR","id":"backup-old","kind":"workflow","slot":"backup","content":"夜间快照保留七天，超过一周自动轮换。","session":"fixture-writer-0"}
+{"at":"2025-02-01T00:00:00+00:00","project":"CEDAR","id":"backup-new","kind":"workflow","slot":"backup","content":"夜间快照保留十四天，按双周做恢复演练。","session":"fixture-writer-1"}
+{"at":"2025-02-02T00:00:00+00:00","project":"CEDAR","id":"cadence","kind":"decision","slot":"calendar","content":"检修窗口固定在每周三晚上。","session":"fixture-writer-2"}
+{"at":"2025-02-02T00:00:00+00:00","project":"QUARTZ","id":"backend","kind":"decision","slot":"sql","content":"搜索数据库决定用 PostgreSQL；单元测试用 SQLite。","session":"fixture-writer-3"}
+{"at":"2025-02-02T00:00:00+00:00","project":"QUARTZ","id":"branch","kind":"rule","slot":"branch","content":"只允许把浅色主题合到 preview 分支。","session":"fixture-writer-4"}

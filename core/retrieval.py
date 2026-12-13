@@ -240,6 +240,7 @@ class Retriever:
         project: str = "",
         min_vec_sim: float = 0.58,
         kinds: list[str] | None = None,
+        log_usage: bool = True,
     ) -> list[dict]:
         self._rewrites.set(())
         first_hits = self._recall_single(
@@ -277,7 +278,8 @@ class Retriever:
                     target.append({**merged[key], "score": round(score, 6)})
                 final_hits = _fill_context(direct, related, top_k)
 
-        self._log_usage(final_hits, agent_id=agent_id, session_id=session_id)
+        if log_usage:
+            self._log_usage(final_hits, agent_id=agent_id, session_id=session_id)
         return final_hits
 
     def _recall_single(

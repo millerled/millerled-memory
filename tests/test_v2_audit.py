@@ -167,6 +167,72 @@ def test_feedback_scope(config):
     assert [ack("a","s"), ack("a","s"), ack("b","s"), ack("a","t")] == [1,0,1,1]
 
 
+def test_task_feedback_keeps_exposure_outcome_and_evidence_separate(store, config):
+    for i in range(6):
+        add(store, f"outcome fixture {i}")
+    add(store, "outcome fixture foreign", project="B")
+    maint = Maintainer(store)
+    maint.run()
+    server = create_server_v2(config)
+    scope = dict(agent_id="client1", session_id="run-1", project="A", task_id="task-1")
+    baseline = Retriever(store)._recall_single("outcome fixture", project="A")
+    hits = call(server, "recall", query="outcome fixture", **scope)
+    assert hits["outcome_tracking"] == {"status": "recorded", "exposed": 6}
+    assert [h["id"] for h in hits["items"]] == [h["id"] for h in baseline]
+    ids = [h["id"] for h in hits["items"]]
+
+    def ack(i, outcome, evidence_kind=None, evidence_ref=None, **overrides):
+        return call(server, "ack_memory", record_ids=[ids[i]], outcome=outcome,
+                    evidence_kind=evidence_kind, evidence_ref=evidence_ref, **(scope | overrides))
+
+    assert not ack(0, "helpful")["ok"]
+    assert not ack(0, "helpful", "verified_task_result", "https://example.invalid/private")["ok"]
+    assert not ack(0, "wrong")["ok"]  # Cannot mix legacy and measured outcomes.
+    for overrides in ({"agent_id": "client2"}, {"session_id": "run-2"},
+                      {"project": "B"}, {"task_id": "task-2"}):
+        assert ack(0, "unused", "not_applied", **overrides)["not_exposed"] == 1
+    assert not ack(0, "unused", "not_applied", session_id="default")["ok"]
+
+    with ThreadPoolExecutor(4) as pool:
+        concurrent = list(pool.map(lambda _: ack(0, "helpful", "verified_task_result", "test-run.17"), range(8)))
+    assert sum(row["newly_recorded"] for row in concurrent) == 1
+    assert sum(row["deduplicated"] for row in concurrent) == 7
+    assert ack(0, "unused", "not_applied")["conflicting"] == 1
+    for i, (outcome, evidence, ref) in enumerate((
+        ("unused", "not_applied", None), ("misleading", "user_confirmation", "review.2"),
+        ("stale", "verified_task_result", "test-run.18"), ("unknown", "insufficient", None),
+    ), 1):
+        assert ack(i, outcome, evidence, ref)["newly_recorded"] == 1
+    assert call(server, "recall", query="outcome fixture", **scope)["outcome_tracking"]["exposed"] == 6
+    with closing(store.connect_usage()) as db:
+        assert db.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM task_feedback").fetchone()[0] == 6
+    assert not maint.run().negative_flagged_ids
+    after = Retriever(store)._recall_single("outcome fixture", project="A")
+    assert [(h["id"], h["score"], h["tier"]) for h in after] == [(h["id"], h["score"], h["tier"]) for h in baseline]
+    fb = next(iter(report(store.cfg).values()))["task_feedback"]
+    assert (fb["exposed"], fb["rated"], fb["known"], fb["unrated"]) == (6, 5, 4, 1)
+    assert fb["outcomes"] == dict.fromkeys(("helpful", "unused", "misleading", "stale", "unknown"), 1)
+    assert fb["helpful_over_known"] == fb["misleading_over_known"] == 0.25
+    assert fb["mean_assessment_delay_seconds"] >= 0
+    assert not {"actor", "project", "session_id", "evidence_ref"} & fb.keys()
+
+
+def test_task_feedback_matches_original_provisional_id_and_restore(store, config, tmp_path):
+    from core.recovery import restore
+    pid = add(store, "outcome visible staging")
+    server = create_server_v2(config)
+    scope = dict(agent_id="client1", session_id="run-1", project="A", task_id="task-1")
+    r = call(server, "recall", query="outcome visible staging", **scope)
+    assert r["items"][0]["id"] == pid
+    Maintainer(store).run()
+    assert call(server, "ack_memory", record_ids=[pid], outcome="unused", evidence_kind="not_applied", **scope)["ok"]
+    restore(daily_snapshot(store.cfg), tmp_path / "restored")
+    from dataclasses import replace
+    restored = tmp_path / "restored/data/usage.sqlite"
+    assert next(iter(report(replace(store.cfg, usage_db=restored)).values()))["task_feedback"]["rated"] == 1
+
+
 def test_handoff_compare_and_export(config, monkeypatch):
     server = create_server_v2(config)
     def save(expected):

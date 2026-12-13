@@ -361,6 +361,8 @@ def enqueue_offline_ack(
     session_id: str,
 ) -> dict[str, Any]:
     """Queue an ack_memory signal locally when the VPS is offline."""
+    if outcome not in ("used", "wrong"):
+        return {"ok": False, "queued_offline": False, "offline_fallback": True, "reason": "task_feedback_requires_online_exposure"}
     cleaned = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
     if not cleaned:
         return {"ok": True, "queued_offline": False, "offline_fallback": True}
