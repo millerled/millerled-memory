@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from .config import MemoryConfig
 
@@ -171,6 +171,17 @@ def has_pending_forget(conn):
                 and conn.execute("SELECT 1 FROM pending_forget LIMIT 1").fetchone())
 
 
+@contextmanager
+def db_session(connect, *, transaction=None):
+    """Own the connection and its commit/rollback, or borrow both from the caller."""
+    if transaction is not None:
+        yield transaction
+        return
+    # sqlite3.Connection.__exit__ handles transactions but does not release the file.
+    with closing(connect()) as db, db:
+        yield db
+
+
 class MemoryStore:
     def __init__(self, cfg: MemoryConfig, *, queue_only=False, readonly=False):
         self.cfg = cfg
@@ -230,6 +241,9 @@ class MemoryStore:
     def connect_main_rw(self) -> sqlite3.Connection:
         return self._connect(self.cfg.main_db, readonly=self.readonly)
 
+    def connect_staging_ro(self) -> sqlite3.Connection:
+        return self._connect(self.cfg.staging_db, readonly=True)
+
     def connect_staging(self) -> sqlite3.Connection:
         return self._connect(self.cfg.staging_db, readonly=self.readonly)
 
@@ -239,7 +253,7 @@ class MemoryStore:
     def handoffs(self, *, content=True):
         fields = "project, updated_at" + (", content" if content else "")
         result = {}
-        for connect in (self.connect_main_ro, self.connect_staging):
+        for connect in (self.connect_main_ro, self.connect_staging_ro):
             with closing(connect()) as db:
                 for row in db.execute(f"SELECT {fields} FROM handoffs"):
                     if project := row["project"].strip():
@@ -250,7 +264,7 @@ class MemoryStore:
         """Resolve late acknowledgements while holding the same writer lock as promotion cleanup."""
         if not events:
             return 0
-        with closing(self.connect_usage()) as usage, usage:
+        with db_session(self.connect_usage) as usage:
             usage.execute("BEGIN IMMEDIATE")
             pending = {e[3] for e in events if e[3].startswith("prop_")}
             mapping = {}

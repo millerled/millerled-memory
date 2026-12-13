@@ -11,7 +11,7 @@ from .compiler import ViewCompiler
 from .files import atomic_write
 from .config import MemoryConfig
 from .maintainer import Maintainer
-from .store import MemoryStore
+from .store import MemoryStore, db_session
 from .tombstone import TombstoneLedger
 
 
@@ -87,7 +87,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
     action = args.review_action
 
     if action == "list":
-        with store.connect_staging() as sconn:
+        with contextlib.closing(store.connect_staging_ro()) as sconn:
             rows = [
                 dict(r)
                 for r in sconn.execute(
@@ -109,7 +109,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         print("错误：approve / reject 必须指定 proposal_id。", file=sys.stderr)
         return 1
 
-    with store.connect_staging() as sconn:
+    with db_session(store.connect_staging) as sconn:
         sconn.execute("BEGIN IMMEDIATE")
         row = sconn.execute("SELECT id, route_tier FROM proposals WHERE id = ?", (pid,)).fetchone()
         if not row:

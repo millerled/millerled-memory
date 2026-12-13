@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from core.store import MemoryStore
+from core.store import MemoryStore, db_session
 from core.write_gate import WriteGate
 
 CURSOR_SCHEMA = """
@@ -84,21 +84,21 @@ class CursorTracker:
 
     def __init__(self, store: MemoryStore):
         self.store = store
-        with store.connect_staging() as conn:
+        with db_session(store.connect_staging) as conn:
             conn.executescript(CURSOR_SCHEMA)
         store._ensure_columns(store.cfg.staging_db, "ingest_cursors",
                               {"byte_offset": "INTEGER", "file_id": "TEXT", "tail": "BLOB"})
 
     def get_offset(self, path: Path) -> int:
         key = str(path.resolve())
-        with self.store.connect_staging() as conn:
+        with db_session(self.store.connect_staging) as conn:
             row = conn.execute("SELECT last_line FROM ingest_cursors WHERE source_path = ?", (key,)).fetchone()
         return int(row["last_line"]) if row else 0
 
     def set_offset(self, path: Path, line_no: int) -> None:
         key = str(path.resolve())
         now = datetime.now(timezone.utc).isoformat()
-        with self.store.connect_staging() as conn:
+        with db_session(self.store.connect_staging) as conn:
             conn.execute(
                 """
                 INSERT INTO ingest_cursors (source_path, last_line, updated_at)
@@ -161,7 +161,7 @@ def collect_logs(store, base, source, skip, max_age_days, parse, ingest):
         except OSError:
             continue
         key = str(path.resolve())
-        with stream, store.connect_staging() as conn:
+        with stream, db_session(store.connect_staging) as conn:
             stat = os.fstat(stream.fileno())
             identity = f"{stat.st_dev}:{stat.st_ino}"
             row = conn.execute("SELECT * FROM ingest_cursors WHERE source_path=?", (key,)).fetchone()

@@ -1,6 +1,7 @@
 """Project handoff writes, including version checks against imported v1 projects."""
 from contextlib import closing
 from datetime import datetime, timezone
+from .store import db_session
 from .write_gate import has_credential
 
 
@@ -10,7 +11,7 @@ def save_project_handoff(store, project, content, expected_updated_at=None):
         return {"ok": False, "reason": "empty_handoff"}
     if has_credential(content):
         return {"ok": False, "reason": "blocked_credential"}
-    with closing(store.connect_staging()) as conn, conn:
+    with db_session(store.connect_staging) as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc).isoformat()
         cur = conn.execute("SELECT content, updated_at, version FROM handoffs WHERE project = ?", (proj,)).fetchone()

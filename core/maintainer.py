@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from .files import atomic_write
 from .embeddings import LocalEmbedder, pack_vector
-from .store import MemoryStore
+from .store import MemoryStore, db_session
 from .tombstone import TombstoneLedger, _jaccard
 
 STATUS_MULT = {
@@ -85,7 +85,7 @@ class Maintainer:
 
     def _aggregate_usage(self) -> dict[str, dict]:
         stats: dict[str, dict] = {}
-        with self.store.connect_usage() as uconn:
+        with closing(self.store.connect_usage()) as uconn:
             rows = uconn.execute(
                 "SELECT record_id, signal, COUNT(*) AS cnt, MAX(ts) AS latest_ts FROM usage_events GROUP BY record_id, signal"
             ).fetchall()
@@ -214,7 +214,7 @@ class Maintainer:
     def _finalize(self, sconn, promoted_id_map, to_drop_tombstone, to_park_conflict):
         # 将已晋升提案在 usage.sqlite 中的信号迁移到正式 record_id
         if promoted_id_map:
-            with self.store.connect_usage() as uconn:
+            with db_session(self.store.connect_usage) as uconn:
                 for old_pid, new_rid in promoted_id_map:
                     uconn.execute(
                         "UPDATE OR IGNORE usage_events SET record_id = ? WHERE record_id = ?",
@@ -297,7 +297,7 @@ class Maintainer:
             commit_time = datetime.now(timezone.utc).isoformat()
             if any(p["expires_at"] and p["expires_at"] <= commit_time for p, _ in to_promote):
                 raise _PlanChanged
-            with closing(self.store.connect_main_rw()) as mconn, mconn:
+            with db_session(self.store.connect_main_rw) as mconn:
                 mconn.execute("BEGIN IMMEDIATE")
                 if mconn.execute("SELECT rev FROM record_revision WHERE id=1").fetchone()[0] != revision:
                     raise _PlanChanged

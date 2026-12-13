@@ -113,13 +113,13 @@ def create_server_v2(
     @server.tool(annotations=ReadOnly, structured_output=True)
     def health() -> dict[str, Any]:
         """检查 v2 独立记忆库健康状态（main/staging/usage 库与记录统计）。"""
-        with store.connect_main_ro() as mconn:
+        with contextlib.closing(store.connect_main_ro()) as mconn:
             active = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL").fetchone()[0]
             total = mconn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
             entities = mconn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
             aliases = mconn.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
             vec_cnt = mconn.execute("SELECT COUNT(*) FROM records WHERE valid_to IS NULL AND embedding IS NOT NULL").fetchone()[0]
-        with store.connect_staging() as sconn:
+        with contextlib.closing(store.connect_staging_ro()) as sconn:
             pending = sconn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0]
         handoffs = len(store.handoffs(content=False))
         payload: dict[str, Any] = {

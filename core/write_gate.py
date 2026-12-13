@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import json
 import re
 import uuid
@@ -12,7 +11,7 @@ from .lessons import (
     default_lesson_slot_key,
 )
 from .retrieval import tokenize_bilingual
-from .store import MemoryStore
+from .store import MemoryStore, db_session
 from .tombstone import TombstoneLedger, compute_content_hash
 
 try:
@@ -63,7 +62,7 @@ class WriteGate:
         chash = compute_content_hash(kind, entity, content, project)
         now = datetime.now(timezone.utc)
 
-        with (nullcontext(transaction) if transaction is not None else self.store.connect_staging()) as conn:
+        with db_session(self.store.connect_staging, transaction=transaction) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             # 闸门 1.5：显式删除账本防复活拦截

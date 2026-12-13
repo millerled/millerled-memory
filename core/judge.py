@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .store import MemoryStore
+from .store import MemoryStore, db_session
 from .write_gate import has_credential
 
 JudgeFn = Callable[[dict[str, Any]], list[dict[str, Any]]]
@@ -99,7 +99,7 @@ def record_injection_trace(
 def get_suppressed_hook_ids(store: MemoryStore) -> set[str]:
     """Return record_ids suppressed from automatic Hook injection (still searchable via MCP recall)."""
     try:
-        with store.connect_usage() as uconn:
+        with db_session(store.connect_usage) as uconn:
             rows = uconn.execute("SELECT record_id FROM hook_suppress").fetchall()
         return {str(r["record_id"]) for r in rows}
     except Exception:
@@ -192,7 +192,7 @@ class MemoryJudge:
         fp = _trace_file(self.store)
         if not fp.is_file():
             return []
-        with self.store.connect_usage() as uconn:
+        with db_session(self.store.connect_usage) as uconn:
             done = {
                 (str(r["trace_id"]), str(r["record_id"]))
                 for r in uconn.execute("SELECT trace_id, record_id FROM judge_evaluations").fetchall()
@@ -271,7 +271,7 @@ class MemoryJudge:
                 if dry_run:
                     continue
 
-                with self.store.connect_usage() as uconn:
+                with db_session(self.store.connect_usage) as uconn:
                     uconn.execute(
                         """
                         INSERT OR IGNORE INTO judge_evaluations
@@ -345,7 +345,7 @@ class MemoryJudge:
 
     def build_report(self) -> dict[str, Any]:
         """Compute self-tuning metrics and score-bucket calibration from judge_evaluations."""
-        with self.store.connect_usage() as uconn:
+        with db_session(self.store.connect_usage) as uconn:
             rows = [
                 dict(r)
                 for r in uconn.execute(

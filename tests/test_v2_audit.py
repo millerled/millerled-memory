@@ -1,6 +1,7 @@
 """Regression coverage for the December v2 audit. All writes use temporary stores."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 import json
 import shutil
@@ -16,7 +17,7 @@ from core.maintainer import Maintainer
 from core.quality import report
 from core.retrieval import Retriever
 from core.sources import verify_local
-from core.store import MemoryStore
+from core.store import MemoryStore, db_session
 from core.tombstone import TombstoneLedger
 from core.write_gate import WriteGate
 from memory_mcp_v2 import create_server_v2
@@ -793,3 +794,33 @@ def test_rewrites_do_not_turn_repeated_context_into_a_direct_hit(store):
     assert [h["content"] for h in hits] == ["alpha", "beta", "gamma", "unrelated"]
     assert [bool(h.get("entity_hop")) for h in hits] == [False, False, False, True]
     assert hits[-1]["score"] <= hits[-2]["score"]
+
+
+def test_owned_connections_closed_and_borrowed_transaction_untouched(store, monkeypatch):
+    # Retain references: the connection must close on exit, not during garbage collection.
+    opened = []
+    connect = store._connect
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(store, "_connect", track)
+    gate = WriteGate(store)
+    with closing(store.connect_staging()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        gate.propose(kind="rule", content="discarded", source_agent="test", session_id="s", transaction=db)
+        assert db.in_transaction
+        db.rollback()
+    with pytest.raises(RuntimeError, match="cancel batch"), db_session(store.connect_staging) as batch:
+        gate.propose(kind="rule", content="aborted", source_agent="test", session_id="s", transaction=batch)
+        raise RuntimeError("cancel batch")
+    add(store)
+    assert Maintainer(store).run().promoted_count == 1
+    assert not TombstoneLedger(store).match(kind="rule", entity="shared", content="unused")
+    with closing(store.connect_staging_ro()) as stage, pytest.raises(sqlite3.OperationalError, match="readonly"):
+        stage.execute("DELETE FROM proposals")
+    for db in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            db.execute("SELECT 1")

@@ -30,7 +30,7 @@ from adapters.claude_code import collect_claude_code
 from adapters.codex import collect_codex
 from core.config import MemoryConfig
 from core.lessons import parse_lesson_meta
-from core.store import MemoryStore
+from core.store import MemoryStore, db_session
 from core.write_gate import WriteGate, has_credential
 from core.remote_client import RemoteMCPClient
 
@@ -310,7 +310,7 @@ def open_local_queue_store(cfg: MemoryConfig) -> MemoryStore:
         existing_cursors = _read_local_cursors(cfg.staging_db)
         if existing_cursors:
             _restore_local_cursors(queue_cfg.staging_db, existing_cursors)
-    with qstore.connect_staging() as sconn:
+    with db_session(qstore.connect_staging) as sconn:
         ensure_queue_schema(sconn)
     return qstore
 
@@ -368,7 +368,7 @@ def enqueue_offline_ack(
     raw = json.dumps({"ids": cleaned, "outcome": outcome, "agent_id": agent_id, "session_id": session_id}, sort_keys=True)
     qid = "qack_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     now = datetime.now(timezone.utc).isoformat()
-    with qstore.connect_staging() as sconn:
+    with db_session(qstore.connect_staging) as sconn:
         ensure_queue_schema(sconn)
         sconn.execute(
             """
@@ -633,7 +633,7 @@ async def _push_queue_async(
 def _record_queue_outcomes(qstore: MemoryStore, result: dict[str, Any], max_retries: int = MAX_QUEUE_RETRIES) -> int:
     dead_moved = 0
     now = datetime.now(timezone.utc).isoformat()
-    with qstore.connect_staging() as sconn:
+    with db_session(qstore.connect_staging) as sconn:
         ensure_queue_schema(sconn)
         if result["pushed_prop_ids"]:
             sconn.executemany("DELETE FROM proposals WHERE id = ?", [(pid,) for pid in result["pushed_prop_ids"]])
@@ -693,7 +693,7 @@ def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any], *, scan_logs:
     cc_res = collect_claude_code(qstore) if scan_logs else {"source": "claude-code", "skipped": True}
     cx_res = collect_codex(qstore) if scan_logs else {"source": "codex", "skipped": True}
 
-    with qstore.connect_staging() as sconn:
+    with db_session(qstore.connect_staging) as sconn:
         ensure_queue_schema(sconn)
         pending = [
             dict(r)

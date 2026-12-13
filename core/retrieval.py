@@ -122,7 +122,7 @@ class Retriever:
         proj = (project or "").strip()
         if not proj:
             return None
-        with closing(self.store.connect_staging()) as sconn:
+        with closing(self.store.connect_staging_ro()) as sconn:
             row = sconn.execute(
                 "SELECT project, content, updated_at, version FROM handoffs WHERE project = ?",
                 (proj,),
@@ -470,7 +470,7 @@ class Retriever:
                         prov_score *= 1.35
                     yield round(prov_score, 6), p, p_meta, sig_hits
 
-        with closing(self.store.connect_staging()) as sconn:
+        with closing(self.store.connect_staging_ro()) as sconn:
             psql = "SELECT * FROM proposals WHERE route_tier = 'T1_PROVISIONAL' AND (expires_at IS NULL OR expires_at > ?)"
             scope, args = _scope(proj_filter, kind_filter)
             psql += scope

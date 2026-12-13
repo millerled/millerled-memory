@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .retrieval import tokenize_bilingual
-from .store import MemoryStore, has_pending_forget
+from .store import MemoryStore, db_session, has_pending_forget
 
 TOMBSTONE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_audit (event TEXT NOT NULL);
@@ -67,7 +67,7 @@ class TombstoneLedger:
 
     def _flush_audit(self):
         # Serialize publishers and retry after a crash between file replacement and commit.
-        with closing(self.store.connect_staging()) as db, db:
+        with db_session(self.store.connect_staging) as db:
             db.execute("BEGIN IMMEDIATE")
             pending = [r[0] for r in db.execute("SELECT event FROM pending_audit ORDER BY rowid")]
             if not pending:
@@ -101,7 +101,7 @@ class TombstoneLedger:
 
     @contextmanager
     def _transaction(self):
-        with closing(self.store.connect_staging()) as db, db:
+        with db_session(self.store.connect_staging) as db:
             db.execute("ATTACH DATABASE ? AS facts", (str(self.store.cfg.main_db),))
             db.execute("PRAGMA main.synchronous=FULL")
             db.execute("PRAGMA facts.synchronous=FULL")
@@ -186,7 +186,7 @@ class TombstoneLedger:
         tokens = tokenize_bilingual(content)
         tid = f"tomb_{uuid.uuid4().hex[:12]}"
 
-        with closing(self.store.connect_staging()) as sconn, sconn:
+        with db_session(self.store.connect_staging) as sconn:
             sconn.execute(
                 """
                 INSERT INTO tombstones
@@ -219,7 +219,7 @@ class TombstoneLedger:
         cand_tokens = tokens if tokens is not None else tokenize_bilingual(content)
         ent_low = (entity or "").strip().lower()
 
-        with (nullcontext(transaction) if transaction is not None else self.store.connect_staging()) as sconn:
+        with db_session(self.store.connect_staging, transaction=transaction) as sconn:
             exact = sconn.execute(
                 "SELECT id, record_id, kind, entity, reason, deleted_at FROM tombstones WHERE active = 1 AND (content_hash = ? OR (record_id != '' AND record_id = ?)) LIMIT 1",
                 (chash, record_id),
@@ -246,7 +246,7 @@ class TombstoneLedger:
     def restore(self, tombstone_id: str) -> bool:
         """解除某条墓碑封杀（软恢复，保留审计历史）。"""
         tid = tombstone_id.strip()
-        with closing(self.store.connect_staging()) as sconn, sconn:
+        with db_session(self.store.connect_staging) as sconn:
             cur = sconn.execute("UPDATE tombstones SET active = 0 WHERE id = ? AND active = 1", (tid,))
             changed = cur.rowcount > 0
             if changed:
@@ -258,7 +258,7 @@ class TombstoneLedger:
         return changed
 
     def list_active(self) -> list[dict]:
-        with closing(self.store.connect_staging()) as sconn, sconn:
+        with db_session(self.store.connect_staging) as sconn:
             rows = sconn.execute(
                 "SELECT id, record_id, kind, entity, content, reason, deleted_at FROM tombstones WHERE active = 1 ORDER BY deleted_at DESC"
             ).fetchall()

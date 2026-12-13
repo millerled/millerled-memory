@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import sqlite3
 from pathlib import Path
@@ -11,7 +12,7 @@ from core.compiler import ViewCompiler
 from core.config import MemoryConfig
 from core.maintainer import Maintainer
 from core.retrieval import tokenize_bilingual
-from core.store import MemoryStore
+from core.store import MemoryStore, db_session
 from core.tombstone import TombstoneLedger
 
 
@@ -22,24 +23,19 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
     store = MemoryStore(cfg)
     tombstones = TombstoneLedger(store)
     skipped_tombstones = 0
-    src = sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)
-    src.row_factory = sqlite3.Row
+    with closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as src:
+        src.row_factory = sqlite3.Row
+        entities = [(r["id"], r["label"], r["type"]) for r in src.execute("SELECT id, label, type FROM entities")]
+        aliases = [(r["from_id"], r["to_id"], r["confirmation_source"] or "")
+                   for r in src.execute("SELECT from_id, to_id, confirmation_source FROM aliases")]
+        src_paths = {r["id"]: r["path"] for r in src.execute("SELECT id, path FROM sources")}
+        handoffs = [(r["project"], r["content"], r["updated_at"])
+                    for r in src.execute("SELECT project, content, updated_at FROM handoffs")]
+        rec_rows = src.execute(
+            "SELECT id, source_id, kind, title, payload, status, occurred_at, observed_at, recorded_at, project FROM records"
+        ).fetchall()
 
-    # 1. Entities & Aliases
-    entities = [(r["id"], r["label"], r["type"]) for r in src.execute("SELECT id, label, type FROM entities").fetchall()]
     ent_label_map = {eid: lbl for eid, lbl, _ in entities}
-    aliases = [(r["from_id"], r["to_id"], r["confirmation_source"] or "") for r in src.execute("SELECT from_id, to_id, confirmation_source FROM aliases").fetchall()]
-
-    # 2. Sources path lookup
-    src_paths = {r["id"]: r["path"] for r in src.execute("SELECT id, path FROM sources").fetchall()}
-
-    # 3. Handoffs
-    handoffs = [(r["project"], r["content"], r["updated_at"]) for r in src.execute("SELECT project, content, updated_at FROM handoffs").fetchall()]
-
-    # 4. Records
-    rec_rows = src.execute(
-        "SELECT id, source_id, kind, title, payload, status, occurred_at, observed_at, recorded_at, project FROM records"
-    ).fetchall()
 
     v2_records = []
     v2_fts = []
@@ -88,9 +84,7 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         for eid in ent_ids:
             v2_rec_ents.append((r["id"], eid))
 
-    src.close()
-
-    with store.connect_main_rw() as dst:
+    with db_session(store.connect_main_rw) as dst:
         dst.execute("DELETE FROM records_fts")
         dst.executemany(
             """
@@ -107,7 +101,7 @@ def migrate_v1_to_v2(legacy_db: Path, cfg: MemoryConfig, *, compute_vectors: boo
         dst.executemany("INSERT OR REPLACE INTO entities (id, label, type) VALUES (?, ?, ?)", entities)
         dst.executemany("INSERT OR REPLACE INTO aliases (from_id, to_id, confirmation_source) VALUES (?, ?, ?)", aliases)
         dst.executemany("INSERT OR IGNORE INTO record_entities (record_id, entity_id) VALUES (?, ?)", v2_rec_ents)
-        with store.connect_staging() as stg:
+        with db_session(store.connect_staging) as stg:
             stg.executemany(
                 "INSERT OR REPLACE INTO handoffs (project, content, updated_at, version) VALUES (?, ?, ?, 1)",
                 handoffs,
