@@ -175,7 +175,7 @@ def _cmd_tombstones(args: argparse.Namespace) -> int:
 def _cmd_judge(args: argparse.Namespace) -> int:
     from .judge import MemoryJudge
     cfg = MemoryConfig.load(args.config)
-    with _sync_exclusive_lock(cfg):
+    with _sync_exclusive_lock(cfg.data_dir):
         store = MemoryStore(cfg)
         judge = MemoryJudge(store)
         out: dict = {}

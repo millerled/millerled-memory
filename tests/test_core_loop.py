@@ -1039,3 +1039,9 @@ def test_cloud_judge_self_scoring_suppress_and_threshold_calibration(tmp_path: P
     assert rep["recommended_min_score"] == 0.75
     md = judge.render_report_markdown(rep)
     assert "JUDGE REPORT" in md and drink_id in md
+
+    # 4) CLI judge --report-only --write-report 入口回归验证
+    from core.cli_commands import main as cli_main
+
+    assert cli_main(["judge", "--report-only", "--write-report", "--config", str(cfg_file), "--json"]) == 0
+    assert (store.cfg.export_dir / "JUDGE_REPORT.md").is_file()
