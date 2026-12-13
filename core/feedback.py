@@ -52,7 +52,7 @@ def acknowledge(store, context, ids, outcome, evidence_kind, evidence_ref):
     if not ids:
         return {"ok": False, "reason": "no_records"}
     now = datetime.now(timezone.utc).isoformat()
-    result = dict(newly_recorded=0, deduplicated=0, not_exposed=0, conflicting=0)
+    result = dict(newly_recorded=0, resolved_unknown=0, deduplicated=0, not_exposed=0, conflicting=0)
     verdict = (outcome, evidence_kind, evidence_ref)
     with db_session(store.connect_usage) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -61,10 +61,10 @@ def acknowledge(store, context, ids, outcome, evidence_kind, evidence_ref):
             old = db.execute(f"SELECT outcome,evidence_kind,evidence_ref FROM task_feedback WHERE {_KEY}", key).fetchone()
             if old is None:
                 result["not_exposed"] += 1
-            elif old[0] is None:
+            elif old[0] is None or (old[0] == "unknown" and outcome != "unknown"):
                 db.execute(f"""UPDATE task_feedback SET outcome=?,evidence_kind=?,evidence_ref=?,assessed_at=?
                     WHERE {_KEY}""", (*verdict, now, *key))
-                result["newly_recorded"] += 1
+                result["newly_recorded" if old[0] is None else "resolved_unknown"] += 1
             else:
                 result["deduplicated" if tuple(old) == verdict else "conflicting"] += 1
     return {"ok": not (result["not_exposed"] or result["conflicting"]), **result}

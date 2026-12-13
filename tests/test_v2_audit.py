@@ -216,6 +216,20 @@ def test_task_feedback_keeps_exposure_outcome_and_evidence_separate(store, confi
     assert fb["helpful_over_known"] == fb["misleading_over_known"] == 0.25
     assert fb["mean_assessment_delay_seconds"] >= 0
     assert not {"actor", "project", "session_id", "evidence_ref"} & fb.keys()
+    assert not ack(4, "misleading")["ok"]
+    with ThreadPoolExecutor(4) as pool:
+        upgrades = list(pool.map(lambda _: ack(4, "misleading", "verified_task_result", "test-run.19"), range(8)))
+    assert sum(row["resolved_unknown"] for row in upgrades) == 1
+    assert sum(row["newly_recorded"] for row in upgrades) == 0
+    assert sum(row["deduplicated"] for row in upgrades) == 7
+    assert ack(4, "unknown", "insufficient")["conflicting"] == 1
+    assert ack(4, "unused", "not_applied")["conflicting"] == 1
+    fb = next(iter(report(store.cfg).values()))["task_feedback"]
+    assert (fb["exposed"], fb["rated"], fb["known"], fb["unrated"]) == (6, 5, 5, 1)
+    assert fb["outcomes"]["misleading"] == 2 and fb["outcomes"]["unknown"] == 0
+    assert fb["misleading_over_known"] == 0.4
+    assert ack(5, "unknown", "insufficient")["newly_recorded"] == 1
+    assert ack(5, "unused", "not_applied")["resolved_unknown"] == 1
 
 
 def test_task_feedback_matches_original_provisional_id_and_restore(store, config, tmp_path):
