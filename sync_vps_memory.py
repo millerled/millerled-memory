@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -148,10 +150,7 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
                         continue
                     dst = cfg.data_dir / src.name
                     if src.suffix == ".sqlite":
-                        # Remove stale local WAL/SHM sidecars before swapping SQLite file
-                        for suffix in ("-wal", "-shm"):
-                            Path(str(dst) + suffix).unlink(missing_ok=True)
-                        with sqlite3.connect(src) as sconn, sqlite3.connect(dst, timeout=15.0) as dconn:
+                        with closing(sqlite3.connect(src)) as sconn, closing(sqlite3.connect(dst, timeout=15.0)) as dconn:
                             sconn.backup(dconn)
                     else:
                         tmp_dst = dst.with_name(f".{dst.name}.tmp")
@@ -178,7 +177,7 @@ def pull_from_vps(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, Any]:
         for db_name in ("main.sqlite", "staging.sqlite", "usage.sqlite"):
             src_db = cfg.data_dir / db_name
             if src_db.is_file():
-                with sqlite3.connect(src_db, timeout=15.0) as sc, sqlite3.connect(today_dir / db_name) as dc:
+                with closing(sqlite3.connect(src_db, timeout=15.0)) as sc, closing(sqlite3.connect(today_dir / db_name)) as dc:
                     sc.backup(dc)
         tomb = cfg.data_dir / "tombstones.jsonl"
         if tomb.is_file():
@@ -227,9 +226,13 @@ def push_local_sessions(cfg: MemoryConfig, target: dict[str, Any]) -> dict[str, 
 
     queue_dir = cfg.data_dir / "local-ingest"
     queue_dir.mkdir(parents=True, exist_ok=True)
-    queue_cfg = MemoryConfig(
+    queue_cfg = replace(
+        cfg,
         data_dir=queue_dir,
-        export_dir=cfg.export_dir,
+        main_db=queue_dir / "main.sqlite",
+        staging_db=queue_dir / "staging.sqlite",
+        usage_db=queue_dir / "usage.sqlite",
+        sessions_db=queue_dir / "sessions.sqlite",
         vector_enabled=False,
     )
     qstore = MemoryStore(queue_cfg)
