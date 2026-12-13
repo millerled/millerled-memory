@@ -1045,3 +1045,22 @@ def test_cloud_judge_self_scoring_suppress_and_threshold_calibration(tmp_path: P
 
     assert cli_main(["judge", "--report-only", "--write-report", "--config", str(cfg_file), "--json"]) == 0
     assert (store.cfg.export_dir / "JUDGE_REPORT.md").is_file()
+
+def test_readonly_recall_returns_hits_without_recording_usage(tmp_path):
+    from contextlib import closing
+
+    store = _make_store(tmp_path)
+    result = WriteGate(store).propose(
+        kind="workflow", project="fixture", entity="restore",
+        content="restorefixture checks backup parity", explicit_user_intent=True,
+        source_agent="fixture_writer", session_id="fixture-write",
+    )
+    assert result["accepted"]
+    assert Maintainer(store).run().promoted_count == 1
+    with closing(store.connect_usage()) as db:
+        before = db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
+    restored = Retriever(MemoryStore(store.cfg, readonly=True))
+    hits = restored.recall("restorefixture", project="fixture", agent_id="fixture_reader", session_id="read-only")
+    assert [hit["content"] for hit in hits] == ["restorefixture checks backup parity"]
+    with closing(store.connect_usage()) as db:
+        assert db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == before

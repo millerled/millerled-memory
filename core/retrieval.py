@@ -598,7 +598,7 @@ class Retriever:
         return {"query": q, "search_mode": search_mode, "count": len(rows), "matches": rows}
 
     def _log_usage(self, items: list[dict], *, agent_id: str, session_id: str) -> None:
-        if not items:
+        if not items or self.store.readonly:
             return
         now = datetime.now(timezone.utc).isoformat()
         self.store.record_usage([(now, session_id, agent_id, it["id"], "recalled", rank, it["score"])
