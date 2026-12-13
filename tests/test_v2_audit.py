@@ -760,3 +760,36 @@ def test_graph_deleted_only_and_tag_do_not_expand(store):
     assert [v["id"] for v in r.person_graph("Avie", project="A", hops=2)["records"]] == ["one"]
     result = r.person_graph("Dan", project="A")
     assert not any(result[k] for k in ("records", "seed_ids", "entities"))
+
+
+def test_common_terms_keep_the_answer_before_entity_context(store, config):
+    # Both topics appear in half the corpus, giving a tiny (but valid) BM25 score.
+    gate = WriteGate(store)
+    for project, days in (("A", 3), ("B", 5)):
+        for slot, text in (("backup", f"夜间备份保留{days}天"), ("ship", "发布窗口固定每周五晚上")):
+            gate.propose(project=project, kind="workflow", entity="service", slot_key=slot,
+                         content=text, session_id=f"cc_{slot}", source_agent="client1")
+    assert Maintainer(store).run().promoted_count == 4
+    server = create_server_v2(config)
+    for query, answer in (("备份保留多久", "夜间备份保留3天"), ("发布窗口", "发布窗口固定每周五晚上")):
+        for limit in (1, 8):
+            items = call(server, "recall", query=query, project="A", agent_id="client2",
+                         session_id="codex_next", top_k=limit)["items"]
+            assert items[0]["content"] == answer
+            assert [r["project"] for r in items] == ["A"] * min(limit, 2)
+            if limit > 1:
+                assert items[0]["score"] >= items[1]["score"]
+                assert items[0]["id"] != items[1]["id"]
+
+
+def test_rewrites_do_not_turn_repeated_context_into_a_direct_hit(store):
+    from core.query_rewriter import QueryRewriter
+    for text in ("unrelated", "alpha", "beta", "gamma"):
+        add(store, text)
+    Maintainer(store).run()
+    rw = QueryRewriter(enabled=True, rewrite_fn=lambda *_: ["alpha", "beta", "gamma"])
+    hits = Retriever(store, rewriter=rw).recall("missing", project="A", agent_id="client",
+                                                session_id="followup", top_k=4)
+    assert [h["content"] for h in hits] == ["alpha", "beta", "gamma", "unrelated"]
+    assert [bool(h.get("entity_hop")) for h in hits] == [False, False, False, True]
+    assert hits[-1]["score"] <= hits[-2]["score"]

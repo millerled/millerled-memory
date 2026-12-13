@@ -63,6 +63,22 @@ def _escape_like(text):
     return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
+def _fill_context(direct, related, top_k):
+    """Entity neighbors are supporting context, not independent evidence for this query."""
+    if not direct or len(direct) >= top_k:
+        return direct[:top_k]
+    seen = {row["id"] for row in direct}
+    # Common terms can have BM25 scores near zero. Keep the public scores ordered too.
+    ceiling = round(direct[-1]["score"] * 0.45, 8)
+    for row in related:
+        if row["id"] not in seen:
+            seen.add(row["id"])
+            direct.append({**row, "score": min(row["score"], ceiling)})
+            if len(direct) == top_k:
+                break
+    return direct
+
+
 _GRAPH_FIELDS = "id,kind,entity,project,title,content,evidence_quote,source_path,observed_at,status,tier"
 
 
@@ -182,7 +198,6 @@ class Retriever:
 
     def _expand_entity_hop(self, conn, seed_items: list[dict], *, allowed_tiers: tuple[str, ...], rrf_k: int, project="", kinds=()) -> list[dict]:
         """实体一跳扩展（Entity-Hop）：沿命中记录的 entity 捞出关联热/温层记录，增强跨会话多跳召回。"""
-        seed_ids = {it["id"] for it in seed_items}
         seed_entities = [it["entity"] for it in seed_items[:3] if it.get("entity")]
         if not seed_entities:
             return []
@@ -202,8 +217,6 @@ class Retriever:
         ).fetchall()
         extra: list[dict] = []
         for idx_h, r in enumerate(rows, start=1):
-            if r["id"] in seed_ids:
-                continue
             hop_score = round((0.45 / (rrf_k + idx_h)) * float(r["freshness_score"]), 6)
             extra.append({**dict(r), "score": hop_score, "provisional": False, "entity_hop": True})
         return extra
@@ -240,8 +253,10 @@ class Retriever:
             if sub_queries:
                 self._rewrites.set(tuple(sub_queries))
                 rrf_k = max(1, int(self.store.cfg.rrf_k))
-                merged: dict[str, dict] = {}
-                rrf_scores: dict[str, float] = {}
+                # A record can be a neighbor in one pass and a direct hit in another.
+                # Repeated neighborhood votes must not raise its direct rank.
+                merged: dict[tuple[bool, str], dict] = {}
+                rrf_scores: dict[tuple[bool, str], float] = {}
 
                 all_passes = [first_hits] + [
                     self._recall_single(
@@ -251,15 +266,16 @@ class Retriever:
                 ]
                 for pass_items in all_passes:
                     for rank_idx, item in enumerate(pass_items, start=1):
-                        rid = item["id"]
-                        merged.setdefault(rid, item)
+                        key = (bool(item.get("entity_hop")), item["id"])
+                        merged.setdefault(key, item)
                         fresh = float(item.get("freshness_score", 1.0))
-                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (rrf_k + rank_idx)) * fresh
+                        rrf_scores[key] = rrf_scores.get(key, 0.0) + fresh / (rrf_k + rank_idx)
 
-                final_hits = [
-                    {**merged[rid], "score": round(sc, 6)}
-                    for rid, sc in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
-                ]
+                direct, related = [], []
+                for key, score in sorted(rrf_scores.items(), key=itemgetter(1), reverse=True):
+                    target = related if key[0] else direct
+                    target.append({**merged[key], "score": round(score, 6)})
+                final_hits = _fill_context(direct, related, top_k)
 
         self._log_usage(final_hits, agent_id=agent_id, session_id=session_id)
         return final_hits
@@ -396,16 +412,14 @@ class Retriever:
 
             if self.store.cfg.include_provisional:
                 self._append_provisional(results, q_tokens, proj_filter, kind_filter, query, err_intent,
-                                         use_rrf, rrf_k, max(3, top_k))
+                                         use_rrf, rrf_k, top_k)
 
-            results.sort(key=lambda x: x["score"], reverse=True)
-            if results:
-                hop_items = self._expand_entity_hop(conn, results[:3], allowed_tiers=allowed_tiers, rrf_k=rrf_k, project=proj_filter, kinds=kind_filter)
-                if hop_items:
-                    seen = {item["id"] for item in results}
-                    results.extend(item for item in hop_items if item["id"] not in seen)
-                    results.sort(key=lambda x: x["score"], reverse=True)
-            return results[:top_k]
+            results.sort(key=itemgetter("score"), reverse=True)
+            if not results or len(results) >= top_k:
+                return results[:top_k]
+            related = self._expand_entity_hop(conn, results, allowed_tiers=allowed_tiers,
+                                              rrf_k=rrf_k, project=proj_filter, kinds=kind_filter)
+            return _fill_context(results, related, top_k)
 
     @staticmethod
     def _rank(candidates, fts_ranks, vec_ranks, ascii_terms, query, err_intent, rrf_k):
@@ -461,7 +475,6 @@ class Retriever:
             scope, args = _scope(proj_filter, kind_filter)
             psql += scope
             pparams = [datetime.now(timezone.utc).isoformat(), *args]
-            # The first three results seed entity expansion, even when top_k is smaller.
             best = nlargest(limit, matches(sconn.execute(psql, pparams)), key=itemgetter(0))
         for score, p, p_meta, sig_hits in best:
             prov_item = {
