@@ -298,7 +298,8 @@ class Retriever:
         if not q_tokens:
             return []
 
-        unique_q = list(dict.fromkeys(q_tokens[:16]))
+        # Keep the cap on distinct clues. Repeated text otherwise discards later clues.
+        unique_q = list(dict.fromkeys(q_tokens))[:16]
         fts_query = " OR ".join(f'"{t}"' for t in unique_q)
         allowed_tiers = ("hot", "warm") if include_warm else ("hot",)
         placeholders = ",".join("?" for _ in allowed_tiers)

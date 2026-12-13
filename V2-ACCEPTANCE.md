@@ -63,3 +63,12 @@ v2.8.3 保留 MCP 的九个工具及既有命令行参数。使用 Python 3.11�
 
 - 自建写连接离开作用域时先提交或回滚，再关闭；已有事务交给提案或墓碑检查时，仍由发起方决定提交、回滚和关闭。维护流程中暂存库的显式提交顺序不变。查询暂存候选和交接记录使用只读连接。
 - Windows 回归保留连接的强引用，检查正常返回和异常回滚后句柄不再可用，不依赖垃圾回收。实现不保留空闲连接池，也不调整 WAL 和同步策略。频繁交替写入、维护和读取时，及时关闭最后一个连接有额外的文件开销。
+
+## 离线纵向检索评测
+
+`python -m eval.replay_v2_history --events <events.jsonl> --cases <cases.jsonl> --scratch <本地隔离目录>`
+
+- 事件每行填写 `id, at, project, session, kind, slot, content`，可选 `entity`。案例每行填写 `at, project, session, group, query, expected`，可选 `obsolete, include_warm`。时间须有 UTC 偏移；`expected`、`obsolete` 是事件 ID 数组，无答案明确写 `expected: []`。group 允许 `carryover`、`revision`、`ambiguous`、`wrong_scope`、`unanswered`。来源会话与提问会话不重叠。同刻和将来的记录均不可见。要比较同主题的早期、后期状态，使用相同 project / kind / slot 和不同时间。
+- 在检索前先存档事件和预期标签、分开保留直问与改问、明确哪些是同一个问题簇。理想情况下由未看过召回结果的人核验，能充分回答的证据均可进入 `expected`，过时冲突放到 `obsolete`。用 `--checkout` 指定同一台机上的旧版代码进行对照，使用相同两份输入；`--top-k` 调整返回上限（默认 8）。
+- 工具仅在指定目录下创建临时库，通过写入闸门和维护按时间补入事件，关闭向量与在线改写，不记录使用反馈；只输出汇总。 `available` 是至少一条预期证据在热/温层可见的正例数，`top1`、`topk` 与 `positives` 对照；`false_hits` 与 `negatives` 对照，旧证据与 `obsolete_cases` 对照。另外检查跨项目及重复返回。保留合成、真实来源改问、真实原问的独立口径，不把未标注的替代证据判成事实错误。不是最终回答准确率或自动采集覆盖率。
+- 标注、引文和逐条结果只留在授权的本地隔离目录，不放进仓库。默认 CI 的虚构样例覆盖跨会话、同刻截止、流程改版和错误范围。另有单独长查询回归：FTS 的 16 词预算按不同线索算，重复词不会把后面的线索挤掉。

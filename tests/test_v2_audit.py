@@ -418,6 +418,14 @@ def test_audit_never_logs_usage(store):
         assert db.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
 
 
+def test_repeated_query_terms_leave_room_for_distinct_clues(store):
+    add(store, "寒潮预演采用北侧会场")
+    Maintainer(store).run()
+    query = "测试 " * 20 + "寒潮预演"
+    hits = Retriever(store)._recall_single(query, project="A")
+    assert [row["content"] for row in hits] == ["寒潮预演采用北侧会场"]
+
+
 def test_repeated_maintenance_no_revision_churn(store):
     add(store)
     m = Maintainer(store)
