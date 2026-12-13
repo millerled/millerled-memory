@@ -1,5 +1,6 @@
 """Offline recovery of a completed v2 snapshot into a new, isolated directory."""
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import tempfile
 
 from .compiler import ViewCompiler
 from .config import MemoryConfig
-from .store import MemoryStore, has_pending_forget
+from .store import MemoryStore, db_session, has_pending_forget
 
 
 def _check(db, tables):
@@ -113,6 +114,16 @@ def restore(snapshot: Path, destination: Path) -> dict:
         counts["tombstones"] = check_deletions(data)
         cfg = MemoryConfig(data, *(data / (n+".sqlite") for n in (*required, "sessions")), base / "views")
         store = MemoryStore(cfg)
+        # Operational Judge leases are not durable facts. An older backup may predate a release.
+        restored_at = datetime.now(timezone.utc).isoformat()
+        with db_session(store.connect_usage) as db:
+            counts["judge_policies_reset"] = db.execute(
+                "SELECT count(*) FROM judge_policy_controls WHERE action IS NOT NULL").fetchone()[0]
+            db.execute("""UPDATE judge_policy_controls SET
+                review_after=max(review_after,?),action=NULL,applied_at=NULL,expires_at=NULL,exposures=0,adverse=0""",
+                (restored_at,))
+            db.execute("""INSERT OR IGNORE INTO judge_policy_controls(record_id,review_after)
+                SELECT DISTINCT record_id,? FROM judge_policy_samples""", (restored_at,))
         counts["handoffs"] = len(store.handoffs(content=False))
         counts["views"] = len(ViewCompiler(store).compile_all())
         base.rename(destination)

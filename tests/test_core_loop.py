@@ -945,7 +945,7 @@ def test_cloud_judge_self_scoring_suppress_and_threshold_calibration(tmp_path: P
             f"  min_score: 0.65\n"
             f"judge:\n"
             f"  enabled: true\n"
-            f"  noise_suppress_threshold: 3\n"
+            f"  min_exposures: 3\n"
         ),
         encoding="utf-8",
     )
@@ -1019,25 +1019,25 @@ def test_cloud_judge_self_scoring_suppress_and_threshold_calibration(tmp_path: P
     assert ev["ok"] is True
     assert ev["verdicts"].get("HELPFUL", 0) >= 3
     assert ev["verdicts"].get("NOISE", 0) == 3
-    assert drink_id in ev["newly_suppressed"]
-    assert drink_id in get_suppressed_hook_ids(store)
+    assert drink_id in ev["would_suppress"]
+    assert not ev["newly_suppressed"]
+    assert drink_id not in get_suppressed_hook_ids(store)
 
-    # 2) drink 被自动移出 Hook 主动注入，但 MCP 主动 recall() 依然能查到！
+    # 2) Shadow collection never prevents a direct lookup.
     hook_drink, _ = run_hook(
         cfg_path=cfg_file,
         client="claude",
         event_kind="user_prompt",
         payload={"session_id": "s-after", "prompt": "我平时习惯喝什么美式咖啡加不加糖"},
     )
-    assert "美式咖啡" not in hook_drink
     mcp_hits = ret.recall("美式咖啡不加糖", agent_id="claude-code", session_id="s-mcp")
     assert any(h["id"] == drink_id for h in mcp_hits)
 
     # 3) 校准报告能正确统计并给出推荐阈值
     rep = judge.build_report()
-    assert rep["suppressed_count"] == 1
+    assert rep["suppressed_count"] == 0
     assert rep["recommended_min_score"] == 0.75
-    md = judge.render_report_markdown(rep)
+    md = judge.render_report_markdown({**rep, "would": ev["decisions"]})
     assert "JUDGE REPORT" in md and drink_id in md
 
     # 4) CLI judge --report-only --write-report 入口回归验证

@@ -302,11 +302,16 @@ def create_server_v2(
             if any(v is not None for v in (project, task_id, evidence_kind, evidence_ref)):
                 return {"ok": False, "reason": "legacy_and_task_feedback_cannot_be_mixed"}
             signal = "confirmed_used" if outcome == "used" else "negative_signal"
+            judge_actor = _AUTH_AGENT_OVERRIDE.get() or eff_agent
+            release_judge = (outcome == "used" and judge_actor not in ("unknown-agent", "")
+                             and (session_id or "").strip() not in ("", "default"))
+            if outcome == "used":
+                eff_agent = judge_actor
             now = datetime.now(timezone.utc).isoformat()
             session_id = feedback_session(eff_agent, session_id)
             cleaned_ids = [rid.strip() for rid in record_ids if rid and rid.strip()][:20]
             recorded = store.record_usage([(now, session_id, eff_agent, rid, signal, 0, 0.)
-                                           for rid in cleaned_ids])
+                                           for rid in cleaned_ids], release_judge=release_judge)
             return {
                 "ok": True,
                 "signal": signal,

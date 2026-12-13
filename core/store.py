@@ -5,6 +5,10 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from .config import MemoryConfig
 
+# V1 Judge wrote into the same signal namespace as authentic MCP acknowledgements.
+# Its dedicated writer and unwrapped session namespace identify those rows.
+LEGACY_JUDGE_USAGE = "agent_id='cloud-judge' AND session_id GLOB 'judge_*' AND signal IN ('judge_helpful','judge_noise','negative_signal')"
+
 _SHARED_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_forget (
     id TEXT PRIMARY KEY, record_id TEXT NOT NULL, digest TEXT NOT NULL,
@@ -145,6 +149,17 @@ CREATE TABLE IF NOT EXISTS hook_suppress (
     reason TEXT DEFAULT '',
     suppressed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS judge_policy_samples (
+    record_id TEXT NOT NULL, exposure_key TEXT NOT NULL, trace_id TEXT NOT NULL,
+    exposed_at TEXT NOT NULL, active_mode INTEGER NOT NULL,
+    PRIMARY KEY (record_id,exposure_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS judge_policy_controls (
+    record_id TEXT PRIMARY KEY, action TEXT, applied_at TEXT, expires_at TEXT,
+    review_after TEXT NOT NULL, exposures INTEGER NOT NULL DEFAULT 0,
+    adverse INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_live_judge_controls ON judge_policy_controls(expires_at) WHERE action IS NOT NULL;
 CREATE TABLE IF NOT EXISTS task_feedback (
     actor TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT NOT NULL,
     task_id TEXT NOT NULL, record_id TEXT NOT NULL,
@@ -267,21 +282,52 @@ class MemoryStore:
                         result[project] = dict(row)
         return result
 
-    def record_usage(self, events):
+    def record_usage(self, events, *, release_judge=False):
         """Resolve late acknowledgements while holding the same writer lock as promotion cleanup."""
         if not events:
             return 0
         with db_session(self.connect_usage) as usage:
             usage.execute("BEGIN IMMEDIATE")
-            pending = {e[3] for e in events if e[3].startswith("prop_")}
+            raw_ids = {e[3] for e in events}
+            pending = {rid for rid in raw_ids if rid.startswith("prop_")}
             mapping = {}
-            if pending:
+            aliases = {}
+            active_ids = set()
+            if pending or release_judge:
                 with closing(self.connect_main_ro()) as main:
                     if main.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='promotions'").fetchone():
-                        marks = ",".join("?" for _ in pending)
-                        mapping = dict(main.execute(
-                            f"SELECT proposal_id,record_id FROM promotions WHERE proposal_id IN ({marks})", tuple(pending)))
-            return usage.executemany(
-                "INSERT OR IGNORE INTO usage_events(ts,session_id,agent_id,record_id,signal,rank,score) VALUES(?,?,?,?,?,?,?)",
-                [(ts, sid, agent, mapping.get(rid, rid), signal, rank, score)
-                 for ts, sid, agent, rid, signal, rank, score in events]).rowcount
+                        if pending:
+                            marks = ",".join("?" for _ in pending)
+                            mapping = dict(main.execute(
+                                f"SELECT proposal_id,record_id FROM promotions WHERE proposal_id IN ({marks})", tuple(pending)))
+                        if release_judge:
+                            marks = ",".join("?" for _ in raw_ids)
+                            aliases = dict(main.execute(
+                                f"SELECT record_id,proposal_id FROM promotions WHERE record_id IN ({marks})", tuple(raw_ids)))
+                    if release_judge:
+                        ids = {mapping.get(r, r) for r in raw_ids}
+                        marks = ",".join("?" for _ in ids)
+                        active_ids = {r[0] for r in main.execute(
+                            f"SELECT id FROM records WHERE id IN ({marks}) AND valid_to IS NULL AND status='active'", tuple(ids))}
+            insert = "INSERT OR IGNORE INTO usage_events(ts,session_id,agent_id,record_id,signal,rank,score) VALUES(?,?,?,?,?,?,?)"
+            rows = [(ts, sid, agent, mapping.get(rid, rid), signal, rank, score)
+                    for ts, sid, agent, rid, signal, rank, score in events]
+            if not release_judge:
+                return usage.executemany(insert, rows).rowcount
+            aliases.update((rid, pid) for pid, rid in mapping.items())
+            written = 0
+            for event in rows:
+                ts, sid, _, rid, signal, _, _ = event
+                # Main may have committed promotion before staging/usage cleanup.
+                pid = aliases.get(rid)
+                if pid and usage.execute("SELECT 1 FROM usage_events WHERE session_id=? AND record_id=? AND signal=?",
+                                         (sid, pid, signal)).fetchone():
+                    continue
+                added = usage.execute(insert, event).rowcount
+                written += added
+                if added and signal == "confirmed_used" and rid in active_ids:
+                    usage.execute("""INSERT INTO judge_policy_controls(record_id,review_after) VALUES(?,?)
+                        ON CONFLICT(record_id) DO UPDATE SET
+                        review_after=max(excluded.review_after,coalesce(applied_at,review_after)),
+                        action=NULL,applied_at=NULL,expires_at=NULL,exposures=0,adverse=0""", (rid, ts))
+            return written

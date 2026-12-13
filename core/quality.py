@@ -6,6 +6,7 @@ import json
 import sqlite3
 
 from .feedback import OUTCOMES
+from .store import LEGACY_JUDGE_USAGE
 
 METRICS = ("hit", "misleading", "stale", "cross_project", "handoff_success", "repeat_instruction", "obsolete_workflow")
 
@@ -13,9 +14,9 @@ METRICS = ("hit", "misleading", "stale", "cross_project", "handoff_success", "re
 def report(cfg, labels=None):
     months = defaultdict(dict)
     with closing(sqlite3.connect(cfg.usage_db.as_uri() + "?mode=ro", uri=True)) as db:
-        for month, signal, n in db.execute(
-                "SELECT substr(ts,1,7),signal,count(*) FROM usage_events GROUP BY 1,2"):
-            months[month].setdefault("signals", {})[signal] = n
+        for month, signal, legacy, n in db.execute(
+                f"SELECT substr(ts,1,7),signal,({LEGACY_JUDGE_USAGE}),count(*) FROM usage_events GROUP BY 1,2,3"):
+            months[month].setdefault("legacy_judge_signals" if legacy else "signals", {})[signal] = n
         for month, verdict, n in db.execute(
                 "SELECT substr(judged_at,1,7),verdict,count(*) FROM judge_evaluations GROUP BY 1,2"):
             months[month].setdefault("judge", {})[verdict] = n

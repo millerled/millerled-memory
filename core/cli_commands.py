@@ -184,6 +184,9 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         if not args.report_only:
             out["evaluation"] = judge.evaluate_pending(limit=args.limit, dry_run=args.dry_run)
         rep = judge.build_report()
+        ev = out.get("evaluation", {})
+        if ev.get("shadow_mode"):
+            rep["would"] = ev.get("decisions", [])
         from .quality import report
         out["monthly"] = report(cfg)
         out["report"] = rep
@@ -200,12 +203,15 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             print(
                 f"[millerled-memory judge] traces={ev.get('evaluated_traces', 0)} "
                 f"items={ev.get('evaluated_items', 0)} verdicts={ev.get('verdicts', {})} "
-                f"suppressed={len(ev.get('newly_suppressed', []))}"
+                f"suppressed={len(ev.get('newly_suppressed', []))} "
+                f"WOULD_suppress={len(ev.get('would_suppress', []))} WOULD_penalize={len(ev.get('would_penalize', []))}"
             )
+        def rate(k):
+            return f"{rep[k]:.1%}" if rep[k] is not None else "unknown"
         print(
             f"[millerled-memory judge-report] total={rep['total_evaluated']} "
-            f"helpful={rep['helpful_rate']:.1%} noise={rep['noise_rate']:.1%} "
-            f"misleading={rep['misleading_rate']:.1%} rec_min_score={rep.get('recommended_min_score')}"
+            f"helpful={rate('helpful_rate')} noise={rate('noise_rate')} "
+            f"misleading={rate('misleading_rate')} rec_min_score={rep.get('recommended_min_score')}"
         )
     return 0
 

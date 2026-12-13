@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from .files import atomic_write
 from .embeddings import LocalEmbedder, pack_vector
-from .store import MemoryStore, db_session
+from .store import LEGACY_JUDGE_USAGE, MemoryStore, db_session
 from .tombstone import TombstoneLedger, _jaccard
 
 STATUS_MULT = {
@@ -87,17 +87,24 @@ class Maintainer:
         stats: dict[str, dict] = {}
         with closing(self.store.connect_usage()) as uconn:
             rows = uconn.execute(
-                "SELECT record_id, signal, COUNT(*) AS cnt, MAX(ts) AS latest_ts FROM usage_events GROUP BY record_id, signal"
+                f"""SELECT record_id,signal,({LEGACY_JUDGE_USAGE}) AS legacy,
+                    COUNT(*) AS cnt,MAX(ts) AS latest_ts FROM usage_events
+                WHERE signal IN ('recalled','confirmed_used','negative_signal')
+                GROUP BY record_id,signal,legacy"""
             ).fetchall()
         for r in rows:
             rec = stats.setdefault(
                 r["record_id"],
-                {"recalled": 0, "confirmed_used": 0, "judge_helpful": 0, "negative_signal": 0, "last_confirmed_at": None},
+                {"recalled": 0, "confirmed_used": 0, "negative_signal": 0, "last_confirmed_at": None},
             )
             sig = r["signal"]
+            if r["legacy"]:
+                if sig == "negative_signal":
+                    rec["legacy_negative"] = int(r["cnt"])
+                continue
             if sig in rec:
                 rec[sig] = int(r["cnt"])
-            if sig in ("confirmed_used", "judge_helpful"):
+            if sig == "confirmed_used":
                 prev_ts = rec["last_confirmed_at"]
                 if not prev_ts or (r["latest_ts"] and r["latest_ts"] > prev_ts):
                     rec["last_confirmed_at"] = r["latest_ts"]
@@ -107,11 +114,17 @@ class Maintainer:
         status = record["status"]
         kind = record["kind"]
         pinned = bool(record["pinned"])
-        u = usage or {"recalled": 0, "confirmed_used": 0, "judge_helpful": 0, "negative_signal": 0, "last_confirmed_at": None}
+        u = usage or {"recalled": 0, "confirmed_used": 0, "negative_signal": 0, "last_confirmed_at": None}
 
         neg_flagged = u["negative_signal"] >= 2
         if neg_flagged and status == "active":
             return 0.10, "cold", True
+
+        # Isolate old Judge votes without guessing the prior state of records already demoted.
+        legacy_neg = u.get("legacy_negative", 0)
+        if (status == "active" and record.get("tier") == "cold" and legacy_neg
+                and legacy_neg + u["negative_signal"] >= 2 and not u["confirmed_used"]):
+            return float(record["freshness_score"]), "cold", False
 
         if (pinned or kind in self.exempt_kinds) and status == "active":
             return 1.0, "hot", False
@@ -121,15 +134,15 @@ class Maintainer:
         ):
             return round(min(0.12, float(record.get("freshness_score") or 0.12)), 4), "cold", False
 
-        u_net = max(0.0, 0.2 * u["recalled"] + 1.0 * u["confirmed_used"] + 0.6 * u.get("judge_helpful", 0) - 2.0 * u["negative_signal"])
+        u_net = max(0.0, 0.2 * u["recalled"] + 1.0 * u["confirmed_used"] - 2.0 * u["negative_signal"])
         h_base = float(self.half_life.get(kind, 90.0))
         h_eff = h_base * min(self.rehearsal_cap, 1.0 + 0.35 * math.log1p(u_net))
 
         created_dt = _parse_iso(record["created_at"], now)
         observed_dt = _parse_iso(record.get("observed_at"), created_dt)
         base_dt = min(created_dt, observed_dt)
-        confirmed_dt = _parse_iso(u["last_confirmed_at"] or record.get("last_confirmed_at"), base_dt)
-        anchor_dt = max(base_dt, confirmed_dt)
+        anchor_dt = max(base_dt, _parse_iso(u["last_confirmed_at"], base_dt),
+                        _parse_iso(record.get("last_confirmed_at"), base_dt))
         delta_days = max(0.0, (now - anchor_dt).total_seconds() / 86400.0)
 
         m_status = STATUS_MULT.get(status, 0.5)
@@ -263,7 +276,10 @@ class Maintainer:
                 neg_flagged_ids.append(rec["id"])
             if rec["tier"] != "cold" and new_tier == "cold":
                 demoted_count += 1
-            last_conf = (u or {}).get("last_confirmed_at") or rec["last_confirmed_at"]
+            last_conf = rec["last_confirmed_at"]
+            used_at = (u or {}).get("last_confirmed_at")
+            if used_at and (not last_conf or _parse_iso(used_at, now) > _parse_iso(last_conf, now)):
+                last_conf = used_at
             if (score, new_tier, last_conf) != (rec["freshness_score"], rec["tier"], rec["last_confirmed_at"]):
                 decay_updates.append((score, new_tier, last_conf, rec["id"]))
 

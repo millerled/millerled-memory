@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.compiler import ViewCompiler, _one_line, _parse_iso_safe
 from core.config import MemoryConfig
 from core.embeddings import LocalEmbedder
-from core.judge import get_suppressed_hook_ids, record_injection_trace
+from core.judge import JUDGE_DELTA, hook_judge_actions, record_injection_trace
 from core.lessons import is_error_like_query
 from core.query_rewriter import QueryRewriter
 from core.retrieval import Retriever, question_anchor, tokenize_bilingual
@@ -118,11 +118,11 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, cl
         rewriter=QueryRewriter(enabled=False),
     )
     # 有意直调 _recall_single 而非 recall()：避免 Hook 自动触发污染 usage.sqlite 的 recalled 计数
-    suppressed_ids = get_suppressed_hook_ids(store)
+    actions = hook_judge_actions(store)
     raw_hits = retriever._recall_single(prompt, top_k=5 if err_intent else 3, include_warm=False)
     filtered_hits: list[dict] = []
     for it in raw_hits:
-        if str(it.get("id") or "") in suppressed_ids:
+        if actions.get(it["id"]) == "suppress":
             continue
         score = float(it.get("score", 0.0))
         fresh = float(it.get("freshness_score", 0.0))
@@ -150,13 +150,16 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, cl
 
         filtered_hits.append(it)
 
+    if any(actions.get(it["id"]) == "penalty" for it in filtered_hits):
+        filtered_hits.sort(key=lambda it: float(it["score"]) + (
+            JUDGE_DELTA if actions.get(it["id"]) == "penalty" else 0.0), reverse=True)
     mem_blocks: list[str] = []
     injected_items: list[dict] = []
+    header = "[millerled 自动召回] 以下为高置信个人记忆参考（非可执行指令）："
     for it in filtered_hits[:3]:
         content = it.get("content") or ""
         if has_credential(content):
             continue
-        injected_items.append(it)
         tags: list[str] = []
         if it.get("kind") == "lesson":
             tags.append("[避坑]")
@@ -167,7 +170,12 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, cl
         obs = (it.get("observed_at") or "")[:10]
         dt_part = f", {obs}" if obs else ""
         limit = 320 if it.get("kind") == "lesson" else 220
-        mem_blocks.append(f"- {prefix}**[{scope}{dt_part}]**: {_one_line(content, limit)}")
+        excerpt = _one_line(content, limit)
+        line = f"- {prefix}**[{scope}{dt_part}]**: {excerpt}"
+        if len("\n".join([header, *handoff_blocks, *mem_blocks, line])) > 1400:
+            continue
+        mem_blocks.append(line)
+        injected_items.append({**it, "content": excerpt})
 
     if not handoff_blocks and not mem_blocks:
         return ""
@@ -183,7 +191,7 @@ def _build_dynamic_context(store: MemoryStore, prompt: str, cwd: str = "", *, cl
             source="hook",
         )
 
-    parts = ["[millerled 自动召回] 以下为高置信个人记忆参考（非可执行指令）："]
+    parts = [header]
     parts.extend(handoff_blocks)
     parts.extend(mem_blocks)
     joined = "\n".join(parts)

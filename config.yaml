@@ -53,13 +53,15 @@ hook:
 
 judge:
   enabled: false                  # 开启后由云端 OpenAI 兼容大模型异步自评 Hook 注入质量
+  shadow_mode: true               # 默认只观察，必须显式布尔 false 才可影响 Hook
   base_url: "https://api.deepseek.com/v1"
   api_key_env: "DEEPSEEK_API_KEY"
   model: "deepseek-chat"
   timeout_sec: 15.0
-  min_conf_helpful: 0.80          # >=0.80 判定 HELPFUL 才计入保鲜加权
-  min_conf_misleading: 0.85       # >=0.85 判定 MISLEADING 才计入负反馈
-  noise_suppress_threshold: 3     # 连续/累计 3 次被判 NOISE 自动移出 Hook（仍可 MCP recall）
+  min_conf_helpful: 0.80          # HELPFUL / NOISE 最低置信；不自动确认记忆
+  min_conf_misleading: 0.85       # MISLEADING 最低置信；独立于用户 wrong
+  min_exposures: 12               # 30 天窗内至少 12 个独立、可判定的会话曝光
+  bad_ratio: 0.80                 # 可判定覆盖率及同类负面比例都须达标
 
 legacy_hermes:
   enabled: false                  # 原 Hermes 文件原样保留，但默认彻底冻结不加载

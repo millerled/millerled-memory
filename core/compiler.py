@@ -4,7 +4,7 @@ from .files import atomic_write as _atomic_write
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .lessons import parse_lesson_meta
-from .store import MemoryStore
+from .store import LEGACY_JUDGE_USAGE, MemoryStore
 
 
 def _format_bullets(rows: list[dict], *, show_meta: bool = False) -> str:
@@ -80,13 +80,13 @@ class ViewCompiler:
         try:
             with closing(self.store.connect_usage()) as uconn:
                 urows = uconn.execute(
-                    """
+                    f"""
                     SELECT record_id,
                            MAX(ts) AS last_ts,
                            SUM(CASE WHEN signal = 'confirmed_used' THEN 1 ELSE 0 END) AS used_cnt,
                            SUM(CASE WHEN signal = 'recalled' THEN 1 ELSE 0 END) AS rec_cnt
                     FROM usage_events
-                    WHERE ts >= ?
+                    WHERE ts >= ? AND NOT ({LEGACY_JUDGE_USAGE})
                     GROUP BY record_id
                     """,
                     (cutoff_iso,),
