@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -541,6 +542,122 @@ def test_auth_guardrail_multitoken_body_limit_ratelimit_and_deadletter(tmp_path:
         assert qc.execute("SELECT COUNT(*) FROM proposals WHERE id = 'prop_poison'").fetchone()[0] == 0
         dl = qc.execute("SELECT retry_count, last_error FROM dead_letters WHERE id = 'prop_poison'").fetchone()
         assert dl is not None and dl["retry_count"] == MAX_QUEUE_RETRIES
+
+
+def test_sse_receive_passthrough_401_ratelimit_and_limiter_pruning(tmp_path: Path) -> None:
+    import collections
+    import time
+    from memory_mcp_v2 import _PublicMCPASGIWrapper, _SlidingRateLimiter
+
+    # 1) _SlidingRateLimiter 过期 key 清理与上限封顶
+    limiter = _SlidingRateLimiter(max_requests=5, window_seconds=1.0, max_keys=64)
+    old_ts = time.monotonic() - 10.0
+    for i in range(80):
+        limiter._hits[f"ip:stale-{i}"] = collections.deque([old_ts])
+    assert limiter.allow("ip:fresh") is True
+    assert "ip:stale-0" not in limiter._hits
+    assert "ip:fresh" in limiter._hits
+
+    for i in range(200):
+        limiter.allow(f"ip:burst-{i}")
+    assert len(limiter._hits) <= limiter.max_keys * 2 + 1
+
+    # 2) SSE GET 与 POST _replay_receive 不伪造 http.disconnect
+    seen: list[tuple[str, bool, dict[str, Any]]] = []
+
+    async def _fake_sub_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        method = scope["method"]
+        if method == "GET":
+            msg = await receive()
+            seen.append((method, receive is orig_get_receive, msg))
+        else:
+            first = await receive()
+            second = await receive()
+            seen.append((method, first == {"type": "http.request", "body": b'{"ok":true}', "more_body": False}, second))
+
+    wrapper = _PublicMCPASGIWrapper(
+        {"public-gated": _fake_sub_app},
+        default_mode="public-gated",
+        token_policies={"secret-1": {"agent": "muse", "tool_mode": "public-gated"}},
+        rate_limit_rpm=3,
+        trust_proxy=True,
+    )
+
+    async def _sent(_: dict[str, Any]) -> None:
+        return None
+
+    async def orig_get_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    post_calls = 0
+
+    async def orig_post_receive() -> dict[str, Any]:
+        nonlocal post_calls
+        post_calls += 1
+        if post_calls == 1:
+            return {"type": "http.request", "body": b'{"ok":true}', "more_body": False}
+        return {"type": "custom.keepalive"}
+
+    asyncio.run(
+        wrapper(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/mcp",
+                "headers": [
+                    (b"accept", b"text/event-stream"),
+                    (b"authorization", b"Bearer secret-1"),
+                ],
+                "client": ("10.0.0.1", 1234),
+            },
+            orig_get_receive,
+            _sent,
+        )
+    )
+    asyncio.run(
+        wrapper(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"authorization", b"Bearer secret-1"),
+                ],
+                "client": ("10.0.0.1", 1234),
+            },
+            orig_post_receive,
+            _sent,
+        )
+    )
+    assert seen[0][0] == "GET" and seen[0][1] is True
+    assert seen[1][0] == "POST" and seen[1][1] is True and seen[1][2] == {"type": "custom.keepalive"}
+
+    # 3) 401 暴力枚举触发 429 限流
+    cfg = _write_test_cfg(tmp_path)
+    app = build_http_app(
+        cfg,
+        tool_mode="public-gated",
+        trust_proxy=True,
+        bearer_token="real-secret",
+        rate_limit_rpm=3,
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "X-Forwarded-For": "203.0.113.9",
+    }
+    with TestClient(app) as client:
+        statuses = [
+            client.post(
+                "/mcp",
+                headers={**headers, "Authorization": f"Bearer wrong-{i}"},
+                json={"jsonrpc": "2.0", "id": i, "method": "tools/list", "params": {}},
+            ).status_code
+            for i in range(4)
+        ]
+        assert statuses == [401, 401, 401, 429]
+
 
 
 

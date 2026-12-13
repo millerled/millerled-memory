@@ -371,18 +371,36 @@ def create_server_v2(
 
 
 class _SlidingRateLimiter:
-    """In-memory per-key 60s sliding-window rate limiter."""
+    """In-memory per-key 60s sliding-window rate limiter with bounded stale-key pruning."""
 
-    def __init__(self, *, max_requests: int, window_seconds: float = 60.0) -> None:
+    def __init__(self, *, max_requests: int, window_seconds: float = 60.0, max_keys: int = 2048) -> None:
         self.max_requests = max(0, int(max_requests))
         self.window_seconds = float(window_seconds)
+        self.max_keys = max(64, int(max_keys))
         self._hits: dict[str, collections.deque[float]] = {}
+
+    def _prune_stale(self, cutoff: float) -> None:
+        stale_keys: list[str] = []
+        for k, q in self._hits.items():
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if not q:
+                stale_keys.append(k)
+        for k in stale_keys:
+            self._hits.pop(k, None)
 
     def allow(self, key: str) -> bool:
         if self.max_requests <= 0:
             return True
         now = time.monotonic()
         cutoff = now - self.window_seconds
+        if len(self._hits) > self.max_keys:
+            self._prune_stale(cutoff)
+            while len(self._hits) > self.max_keys * 2:
+                oldest_key = next(iter(self._hits))
+                if oldest_key == key and len(self._hits) == 1:
+                    break
+                self._hits.pop(oldest_key, None)
         dq = self._hits.get(key)
         if dq is None:
             dq = collections.deque()
@@ -566,6 +584,15 @@ class _PublicMCPASGIWrapper:
         if self.token_policies and path != "/healthz":
             matched_tok, policy = self._authenticate(raw_headers)
             if policy is None:
+                ip_key = self._client_key(scope, raw_headers, None)
+                if not self._general_limiter.allow(ip_key):
+                    resp = JSONResponse(
+                        {"error": "rate_limited"},
+                        status_code=429,
+                        headers={"Retry-After": "5"},
+                    )
+                    await resp(scope, receive, send)
+                    return
                 resp = JSONResponse(
                     {"error": "unauthorized"},
                     status_code=401,
@@ -575,35 +602,6 @@ class _PublicMCPASGIWrapper:
                 return
 
         if path != "/healthz":
-            cl_raw = raw_headers.get(b"content-length", b"").decode("latin-1").strip()
-            if cl_raw:
-                try:
-                    if int(cl_raw) > self.max_body_bytes:
-                        resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
-                        await resp(scope, receive, send)
-                        return
-                except ValueError:
-                    pass
-
-            chunks: list[bytes] = []
-            total_bytes = 0
-            while True:
-                msg = await receive()
-                mtype = msg.get("type")
-                if mtype == "http.disconnect":
-                    break
-                chunk = msg.get("body", b"")
-                if chunk:
-                    total_bytes += len(chunk)
-                    if total_bytes > self.max_body_bytes:
-                        resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
-                        await resp(scope, receive, send)
-                        return
-                    chunks.append(chunk)
-                if not msg.get("more_body", False):
-                    break
-            body_bytes = b"".join(chunks)
-
             ckey = self._client_key(scope, raw_headers, matched_tok)
             if not self._general_limiter.allow(ckey):
                 resp = JSONResponse(
@@ -613,26 +611,59 @@ class _PublicMCPASGIWrapper:
                 )
                 await resp(scope, receive, send)
                 return
-            if method == "POST" and self._is_write_rpc(body_bytes):
-                if not self._write_limiter.allow(ckey):
-                    resp = JSONResponse(
-                        {"error": "write_rate_limited"},
-                        status_code=429,
-                        headers={"Retry-After": "5"},
-                    )
-                    await resp(scope, receive, send)
-                    return
 
-            sent = False
+            if method in ("POST", "PUT", "PATCH"):
+                cl_raw = raw_headers.get(b"content-length", b"").decode("latin-1").strip()
+                if cl_raw:
+                    try:
+                        if int(cl_raw) > self.max_body_bytes:
+                            resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
+                            await resp(scope, receive, send)
+                            return
+                    except ValueError:
+                        pass
 
-            async def _replay_receive() -> dict[str, Any]:
-                nonlocal sent
-                if not sent:
-                    sent = True
-                    return {"type": "http.request", "body": body_bytes, "more_body": False}
-                return {"type": "http.disconnect"}
+                chunks: list[bytes] = []
+                total_bytes = 0
+                while True:
+                    msg = await receive()
+                    mtype = msg.get("type")
+                    if mtype == "http.disconnect":
+                        break
+                    chunk = msg.get("body", b"")
+                    if chunk:
+                        total_bytes += len(chunk)
+                        if total_bytes > self.max_body_bytes:
+                            resp = JSONResponse({"error": "payload_too_large"}, status_code=413)
+                            await resp(scope, receive, send)
+                            return
+                        chunks.append(chunk)
+                    if not msg.get("more_body", False):
+                        break
+                body_bytes = b"".join(chunks)
 
-            down_receive = _replay_receive
+                if method == "POST" and self._is_write_rpc(body_bytes):
+                    if not self._write_limiter.allow(ckey):
+                        resp = JSONResponse(
+                            {"error": "write_rate_limited"},
+                            status_code=429,
+                            headers={"Retry-After": "5"},
+                        )
+                        await resp(scope, receive, send)
+                        return
+
+                sent = False
+
+                async def _replay_receive() -> dict[str, Any]:
+                    nonlocal sent
+                    if not sent:
+                        sent = True
+                        return {"type": "http.request", "body": body_bytes, "more_body": False}
+                    return await receive()
+
+                down_receive = _replay_receive
+            else:
+                down_receive = receive
         else:
             down_receive = receive
 
