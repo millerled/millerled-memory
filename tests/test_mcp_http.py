@@ -179,3 +179,77 @@ def test_http_app_probes_roundtrip_and_bearer_auth(tmp_path: Path) -> None:
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         assert ok.status_code == 200
+
+
+def test_remote_mcp_bridge_stdio_to_http_end_to_end(tmp_path: Path) -> None:
+    import socket
+    import sys
+    import threading
+    import time
+    import uvicorn
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    cfg = _write_test_cfg(tmp_path)
+    app = build_http_app(
+        cfg,
+        tool_mode="full",
+        default_agent="unknown-agent",
+        trust_proxy=True,
+        bearer_token="bridge-secret",
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    uv_srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=uv_srv.run, daemon=True)
+    th.start()
+    try:
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            time.sleep(0.1)
+        assert uv_srv.started
+
+        async def _exercise() -> None:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=[
+                    "-I",
+                    "-B",
+                    str(Path(__file__).resolve().parent.parent / "remote_mcp_bridge.py"),
+                    "--url",
+                    f"http://127.0.0.1:{port}/mcp",
+                    "--bearer-token",
+                    "bridge-secret",
+                    "--default-agent",
+                    "codex",
+                ],
+            )
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer, read_timeout_seconds=15) as session:
+                    await session.initialize()
+                    tools = {t.name for t in (await session.list_tools()).tools}
+                    assert {"health", "recall", "propose_memory", "save_handoff"} <= tools
+                    res = await session.call_tool(
+                        "propose_memory",
+                        {
+                            "kind": "decision",
+                            "content": "Codex 通过 remote_mcp_bridge 写入远程主库后，所有客户端可立即召回。",
+                            "project": "BridgeTest",
+                            "explicit_user_intent": True,
+                            "confidence": 0.9,
+                        },
+                    )
+                    assert not res.is_error
+                    assert res.structured_content["accepted"] is True
+                    rec = await session.call_tool("recall", {"query": "remote_mcp_bridge 远程主库"})
+                    assert any("BridgeTest" in it["project"] for it in rec.structured_content["items"])
+
+        asyncio.run(_exercise())
+    finally:
+        uv_srv.should_exit = True
+        th.join(timeout=5)
+
