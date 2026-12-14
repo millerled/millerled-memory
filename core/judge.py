@@ -5,13 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .llm_client import LLMAuthError, OpenAICompatClient
 from .store import MemoryStore, db_session
 from .write_gate import has_credential
 
@@ -151,6 +150,8 @@ class MemoryJudge:
         enabled: bool | None = None,
         base_url: str | None = None,
         api_key_env: str | None = None,
+        api_key_file: str | Path | None = None,
+        fallback: dict[str, Any] | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
         judge_fn: JudgeFn | None = None,
@@ -166,14 +167,27 @@ class MemoryJudge:
         self.min_conf_misleading = float(cfg.judge_min_conf_misleading)
         self.shadow_mode = not cfg.judge_can_act
         self._judge_fn = judge_fn
+        self.client = OpenAICompatClient(
+            enabled=self.enabled,
+            base_url=self.base_url,
+            api_key_env=self.api_key_env,
+            api_key_file=api_key_file if api_key_file is not None else cfg.judge_api_key_file,
+            fallback=fallback if fallback is not None else cfg.judge_fallback,
+            model=self.model,
+            timeout_sec=self.timeout_sec,
+            max_retries=1,
+        )
 
     @property
     def available(self) -> bool:
         if self._judge_fn is not None:
             return True
-        if not self.enabled:
-            return False
-        return bool(os.environ.get(self.api_key_env, "").strip())
+        return self.client.available
+
+    def status(self) -> dict[str, Any]:
+        if self._judge_fn is not None:
+            return {"enabled": self.enabled, "available": True, "mocked": True}
+        return self.client.status()
 
     def _record_sample(self, db, trace, item, rid, now):
         key = _sample_key(trace, item, now)
@@ -215,9 +229,6 @@ class MemoryJudge:
                 "adverse": bad, "ratio": bad / known}
 
     def _call_llm(self, trace: dict[str, Any]) -> list[dict[str, Any]]:
-        api_key = os.environ.get(self.api_key_env, "").strip()
-        if not api_key:
-            return []
         user_payload: dict[str, Any] = {
             "prompt": trace.get("prompt", ""),
             "cwd": trace.get("cwd", ""),
@@ -236,31 +247,15 @@ class MemoryJudge:
         if trace.get("user_followup"):
             user_payload["user_followup"] = str(trace["user_followup"])[:400]
 
-        body = {
-            "model": self.model,
-            "temperature": 0.1,
-            "max_tokens": 500,
-            "messages": [
+        parsed = self.client.chat_json_array(
+            [
                 {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
-        }
-        req = urllib.request.Request(
-            url=f"{self.base_url}/chat/completions",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="POST",
+            temperature=0.1,
+            max_tokens=500,
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        content = raw["choices"][0]["message"]["content"].strip()
-        if content.startswith("```"):
-            content = content.strip("`").lstrip("json").strip()
-        parsed = json.loads(content)
-        return parsed if isinstance(parsed, list) else []
+        return [x for x in parsed if isinstance(x, dict)]
 
     def _load_pending_traces(self, limit: int) -> list[dict[str, Any]]:
         fp = _trace_file(self.store)
@@ -317,11 +312,15 @@ class MemoryJudge:
         evaluated_items = 0
         now = datetime.now(timezone.utc)
         touched = set()
+        auth_error: str | None = None
         for tr in pending:
             if has_credential(str(tr.get("prompt") or "")):
                 continue
             try:
                 raw_verdicts = self._judge_fn(tr) if self._judge_fn is not None else self._call_llm(tr)
+            except LLMAuthError as exc:
+                auth_error = str(exc)
+                break
             except Exception:
                 continue
 
@@ -373,7 +372,7 @@ class MemoryJudge:
                     if decision:
                         proposed.append(decision)
         return {
-            "ok": True,
+            "ok": auth_error is None or evaluated_traces > 0,
             "dry_run": dry_run,
             "shadow_mode": self.shadow_mode,
             "evaluated_traces": evaluated_traces,
@@ -384,6 +383,7 @@ class MemoryJudge:
             "would_suppress": [d["record_id"] for d in proposed if self.shadow_mode and d["action"] == "suppress"],
             "would_penalize": [d["record_id"] for d in proposed if self.shadow_mode and d["action"] == "penalty"],
             "decisions": proposed,
+            **({"auth_error": auth_error} if auth_error else {}),
         }
 
     def build_report(self) -> dict[str, Any]:

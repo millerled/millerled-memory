@@ -746,6 +746,226 @@ def test_push_hook_traces_incremental_and_dedup(tmp_path: Path, monkeypatch: pyt
     assert len(remote_lines) == 3
 
 
+def test_llm_client_key_resolver_think_parse_and_judge_auth_shortcircuit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import os
+    import urllib.error
+    import urllib.request
+    from core.config import MemoryConfig
+    from core.judge import MemoryJudge, record_injection_trace
+    from core.llm_client import KeyResolver, OpenAICompatClient, extract_json_array
+    from core.store import MemoryStore
+
+    # 1) KeyResolver supports .env and raw single-line hot-reload on mtime/size change
+    env_file = tmp_path / "ds.env"
+    env_file.write_text("OTHER=1\nDEEPSEEK_API_KEY='sk-first-key'\n", encoding="utf-8")
+    resolver = KeyResolver("DEEPSEEK_API_KEY", env_file)
+    assert resolver.resolve() == ("sk-first-key", "file")
+
+    env_file.write_text("DEEPSEEK_API_KEY=sk-rotated-key-2\n", encoding="utf-8")
+    st = env_file.stat()
+    os.utime(env_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    assert resolver.resolve() == ("sk-rotated-key-2", "file")
+
+    raw_file = tmp_path / "raw.key"
+    raw_file.write_text("sk-raw-only\n", encoding="utf-8")
+    assert KeyResolver("DEEPSEEK_API_KEY", raw_file).resolve() == ("sk-raw-only", "file")
+
+    # 2) extract_json_array strips <think> and markdown code fences
+    raw_llm = "<think>reasoning here [not json]</think>\n```json\n[{\"record_id\": \"r1\", \"verdict\": \"HELPFUL\"}]\n```"
+    assert extract_json_array(raw_llm) == [{"record_id": "r1", "verdict": "HELPFUL"}]
+
+    # 3) Loopback proxy bypass + fallback failover + 401 short-circuit in MemoryJudge
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    calls: list[str] = []
+
+    class _Resp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+        def __enter__(self) -> _Resp:
+            return self
+        def __exit__(self, *_: Any) -> None:
+            return None
+        def read(self) -> bytes:
+            return self._body
+
+    def _fake_open(req, timeout=10):
+        calls.append(req.full_url)
+        if "3430" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"bad key"))
+        return _Resp(b'{"choices":[{"message":{"content":"[\\"fb_kw\\"]"}}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
+    client = OpenAICompatClient(
+        enabled=True,
+        base_url="http://127.0.0.1:3430/v1",
+        api_key_file=env_file,
+        model="auto/deepseek-v4.1-flash",
+        fallback={"base_url": "https://api.deepseek.com/v1", "api_key_env": "FB_KEY"},
+    )
+    monkeypatch.setenv("FB_KEY", "sk-fb-valid")
+    # Note: loopback builds an opener without ProxyHandler, so patch build_opener too
+    class _Opener:
+        def open(self, req, timeout=10):
+            return _fake_open(req, timeout=timeout)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: _Opener())
+
+    assert client.chat_json_array([{"role": "user", "content": "hi"}]) == ["fb_kw"]
+    assert len(calls) == 2 and client.status()["ok_calls"] == 1
+
+    # Judge without fallback short-circuits on first 401 instead of hitting all traces
+    calls.clear()
+    cfg = _write_test_cfg(tmp_path / "judge_cfg")
+    store = MemoryStore(MemoryConfig.load(cfg))
+    for i in range(3):
+        record_injection_trace(
+            store,
+            client="claude",
+            session_id=f"s-{i}",
+            prompt=f"query {i}",
+            items=[{"id": f"rec_{i}", "kind": "decision", "content": f"fact {i}"}],
+        )
+    judge = MemoryJudge(store, enabled=True, base_url="http://127.0.0.1:3430/v1", api_key_file=env_file, fallback={})
+    ev = judge.evaluate_pending(limit=10)
+    assert ev["ok"] is False and "auth_error" in ev and len(calls) == 1
+
+
+def test_inbound_hashed_tokens_hot_reload_xrealip_and_bridge_refresh(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import os
+    import socket
+    import sys
+    import threading
+    import time
+    import uvicorn
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from memory_mcp_v2 import _TokenPolicyStore
+
+    cfg = _write_test_cfg(tmp_path)
+    tok_file = tmp_path / "tokens.yaml"
+    h_ag = hashlib.sha256(b"tok-ag-1").hexdigest()
+    h_exp = hashlib.sha256(b"tok-expired").hexdigest()
+    tok_file.write_text(
+        (
+            "tokens:\n"
+            "  ag_key:\n"
+            f"    token_sha256: {h_ag}\n"
+            "    agent: antigravity\n"
+            "    tool_mode: full\n"
+            "    rate_limit_rpm: 20\n"
+            "  exp_key:\n"
+            f"    token_sha256: {h_exp}\n"
+            "    agent: old\n"
+            "    tool_mode: read-only\n"
+            "    expires_at: '2020-01-01T00:00:00Z'\n"
+        ),
+        encoding="utf-8",
+    )
+
+    pstore = _TokenPolicyStore(tokens_file=tok_file, reload_interval_sec=0.0)
+    assert pstore.authenticate({b"authorization": b"Bearer tok-ag-1"})[1]["agent"] == "antigravity"
+    assert pstore.authenticate({b"x-api-key": b"tok-ag-1"})[1]["agent"] == "antigravity"
+    assert pstore.authenticate({b"authorization": b"Bearer tok-expired"}) == (None, None)
+
+    # Malformed YAML retains previous valid policies
+    tok_file.write_text("::: [broken yaml", encoding="utf-8")
+    st = tok_file.stat()
+    os.utime(tok_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    assert pstore.authenticate({b"authorization": b"Bearer tok-ag-1"})[1]["agent"] == "antigravity"
+
+    # Update tokens.yaml with rotated key and disabled old key
+    h_ag2 = hashlib.sha256(b"tok-ag-2").hexdigest()
+    tok_file.write_text(
+        (
+            "tokens:\n"
+            "  ag_old:\n"
+            f"    token_sha256: {h_ag}\n"
+            "    agent: antigravity\n"
+            "    tool_mode: full\n"
+            "    disabled: true\n"
+            "  ag_new:\n"
+            f"    token_sha256: {h_ag2}\n"
+            "    agent: antigravity\n"
+            "    tool_mode: full\n"
+        ),
+        encoding="utf-8",
+    )
+    st = tok_file.stat()
+    os.utime(tok_file, ns=(st.st_atime_ns, st.st_mtime_ns + 4_000_000_000))
+    assert pstore.authenticate({b"authorization": b"Bearer tok-ag-1"}) == (None, None)
+    assert pstore.authenticate({b"authorization": b"Bearer tok-ag-2"})[1]["agent"] == "antigravity"
+
+    # X-Real-IP and rightmost X-Forwarded-For defeat spoofed left hop
+    app = build_http_app(cfg, tool_mode="full", trust_proxy=True, tokens_file=tok_file, rate_limit_rpm=2)
+    assert app._client_key({"client": ("10.0.0.1", 1)}, {b"x-real-ip": b"198.51.100.2", b"x-forwarded-for": b"1.2.3.4, 198.51.100.2"}, None) == "ip:198.51.100.2"
+    assert app._client_key({"client": ("10.0.0.1", 1)}, {b"x-forwarded-for": b"1.2.3.4, 198.51.100.9"}, None) == "ip:198.51.100.9"
+
+    # Bridge auto-refreshes token from config_json on 401 without restarting bridge
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    tok_file.write_text(
+        (
+            "tokens:\n"
+            "  bridge_tok:\n"
+            f"    token_sha256: {h_ag}\n"
+            "    agent: antigravity\n"
+            "    tool_mode: full\n"
+        ),
+        encoding="utf-8",
+    )
+    srv_app = build_http_app(cfg, tool_mode="full", trust_proxy=True, tokens_file=tok_file)
+    uv_srv = uvicorn.Server(uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=uv_srv.run, daemon=True)
+    th.start()
+    try:
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            time.sleep(0.1)
+        assert uv_srv.started
+
+        bridge_cfg = tmp_path / "bridge.json"
+        bridge_cfg.write_text(json.dumps({"url": f"http://127.0.0.1:{port}/mcp", "bearer_token": "tok-ag-1"}), encoding="utf-8")
+
+        async def _exercise() -> None:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=[
+                    "-I", "-B",
+                    str(Path(__file__).resolve().parent.parent / "remote_mcp_bridge.py"),
+                    "--config-json", str(bridge_cfg),
+                    "--default-agent", "antigravity",
+                ],
+            )
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer, read_timeout_seconds=15) as session:
+                    await session.initialize()
+                    h1 = await session.call_tool("health", {})
+                    assert not h1.is_error and h1.structured_content["default_agent"] == "antigravity"
+
+                    # Rotate server + local bridge_cfg while bridge process stays alive
+                    tok_file.write_text(
+                        f"tokens:\n  bridge_tok:\n    token_sha256: {h_ag2}\n    agent: antigravity\n    tool_mode: full\n",
+                        encoding="utf-8",
+                    )
+                    st2 = tok_file.stat()
+                    os.utime(tok_file, ns=(st2.st_atime_ns, st2.st_mtime_ns + 6_000_000_000))
+                    bridge_cfg.write_text(json.dumps({"url": f"http://127.0.0.1:{port}/mcp", "bearer_token": "tok-ag-2"}), encoding="utf-8")
+                    srv_app.policy_store._last_check = 0.0
+
+                    h2 = await session.call_tool("health", {})
+                    assert not h2.is_error and h2.structured_content["default_agent"] == "antigravity"
+
+        asyncio.run(_exercise())
+    finally:
+        uv_srv.should_exit = True
+        th.join(timeout=5)
+
+
+
 
 
 

@@ -10,7 +10,7 @@ import uuid
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -71,6 +71,7 @@ def create_bridge_server(
     server_name: str = "miller memory.mcp",
     timeout: float = 20.0,
     fallback_config: str | Path | None = None,
+    token_provider: Callable[[], str | None] | None = None,
 ) -> Server[RemoteMCPClient]:
     """Create a low-level MCP stdio Server proxying all tools to the remote VPS HTTPS MCP."""
     _READ_ONLY_TOOLS = frozenset({"health", "recall", "person_graph", "search_sources", "profile"})
@@ -108,7 +109,12 @@ def create_bridge_server(
 
     @asynccontextmanager
     async def _lifespan(_server: Server[RemoteMCPClient]):
-        async with RemoteMCPClient(url, bearer_token=bearer_token, timeout=timeout) as client:
+        async with RemoteMCPClient(
+            url,
+            bearer_token=bearer_token,
+            timeout=timeout,
+            token_provider=token_provider,
+        ) as client:
             yield client
 
     async def _on_list_tools(ctx, params):
@@ -244,6 +250,11 @@ def create_bridge_server(
 
 async def _run_bridge(args: argparse.Namespace) -> None:
     url, token = _load_connection_settings(args)
+
+    def _reload_token() -> str | None:
+        _, refreshed = _load_connection_settings(args)
+        return refreshed
+
     server = create_bridge_server(
         url=url,
         bearer_token=token,
@@ -251,6 +262,7 @@ async def _run_bridge(args: argparse.Namespace) -> None:
         server_name=args.server_name,
         timeout=args.timeout,
         fallback_config=args.fallback_config,
+        token_provider=_reload_token,
     )
     init_opts = server.create_initialization_options()
     async with stdio_server() as (read_stream, write_stream):

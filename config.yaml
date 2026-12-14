@@ -22,6 +22,7 @@ retrieval:
     enabled: false                # 仅在首轮命中不足时按需触发 LLM 查询改写
     base_url: "https://api.deepseek.com/v1"
     api_key_env: "DEEPSEEK_API_KEY"
+    api_key_file: ""              # 可选：密钥文件路径（支持 mtime 热重载，优先生效）
     model: "deepseek-chat"
     timeout_sec: 2.5              # 超时静默降级回首轮结果，绝不阻塞 MCP
     min_hits_trigger: 2
@@ -56,6 +57,7 @@ judge:
   shadow_mode: true               # 默认只观察，必须显式布尔 false 才可影响 Hook
   base_url: "https://api.deepseek.com/v1"
   api_key_env: "DEEPSEEK_API_KEY"
+  api_key_file: ""                # 可选：密钥文件路径（支持 mtime 热重载，优先生效）
   model: "deepseek-chat"
   timeout_sec: 15.0
   min_conf_helpful: 0.80          # HELPFUL / NOISE 最低置信；不自动确认记忆

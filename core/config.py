@@ -68,6 +68,10 @@ class MemoryConfig:
     judge_bad_ratio: float = 0.8
     legacy_hermes_enabled: bool = False
     raw: dict = field(default_factory=dict)
+    rewrite_api_key_file: Path | None = None
+    judge_api_key_file: Path | None = None
+    rewrite_fallback: dict = field(default_factory=dict)
+    judge_fallback: dict = field(default_factory=dict)
 
     @property
     def judge_can_act(self) -> bool:
@@ -124,4 +128,12 @@ class MemoryConfig:
             judge_bad_ratio=judge_ratio,
             legacy_hermes_enabled=bool(data.get("legacy_hermes", {}).get("enabled", False)),
             raw=data,
+            rewrite_api_key_file=_expand(str(rw["api_key_file"])) if str(rw.get("api_key_file") or "").strip() else None,
+            judge_api_key_file=(
+                _expand(str(jg["api_key_file"]))
+                if str(jg.get("api_key_file") or "").strip()
+                else (_expand(str(rw["api_key_file"])) if str(rw.get("api_key_file") or "").strip() else None)
+            ),
+            rewrite_fallback=dict(rw["fallback"]) if isinstance(rw.get("fallback"), dict) else {},
+            judge_fallback=dict(jg["fallback"]) if isinstance(jg.get("fallback"), dict) else {},
         )

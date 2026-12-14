@@ -108,6 +108,8 @@ class Retriever:
             enabled=store.cfg.rewrite_enabled,
             base_url=store.cfg.rewrite_base_url,
             api_key_env=store.cfg.rewrite_api_key_env,
+            api_key_file=store.cfg.rewrite_api_key_file,
+            fallback=store.cfg.rewrite_fallback,
             model=store.cfg.rewrite_model,
             timeout_sec=store.cfg.rewrite_timeout_sec,
             max_rewrites=store.cfg.rewrite_max_queries,
